@@ -365,9 +365,16 @@ function fmtPlan(oauth) {
 
 // ---------- visual builders (no `this`) ----------
 
+function makeVerticalBox(styleClass) {
+    const box = new St.BoxLayout({ style_class: styleClass });
+    // St.BoxLayout's direction property changed in Shell 48. Its Clutter
+    // layout manager exposes orientation across all supported versions.
+    box.layout_manager.orientation = Clutter.Orientation.VERTICAL;
+    return box;
+}
+
 function makeProgressBar(percent) {
     const track = new St.BoxLayout({
-        orientation: Clutter.Orientation.HORIZONTAL,
         style_class: 'tokens-bar-track',
     });
     track.set_width(BAR_WIDTH);
@@ -381,9 +388,9 @@ function makeProgressBar(percent) {
 }
 
 function makeWindowRow(label, utilization, resetDate, now) {
-    const row = new St.BoxLayout({ orientation: Clutter.Orientation.VERTICAL, style_class: 'tokens-window-row' });
+    const row = makeVerticalBox('tokens-window-row');
 
-    const top = new St.BoxLayout({ orientation: Clutter.Orientation.HORIZONTAL, style_class: 'tokens-window-row-top' });
+    const top = new St.BoxLayout({ style_class: 'tokens-window-row-top' });
     top.add_child(new St.Label({
         text: label,
         style_class: 'tokens-window-label',
@@ -411,7 +418,7 @@ function makeWindowRow(label, utilization, resetDate, now) {
 }
 
 function makeServiceHeader(iconWidget, name, metaText) {
-    const box = new St.BoxLayout({ orientation: Clutter.Orientation.HORIZONTAL, style_class: 'tokens-svc-header' });
+    const box = new St.BoxLayout({ style_class: 'tokens-svc-header' });
     box.add_child(iconWidget);
     box.add_child(new St.Label({
         text: name,
@@ -451,7 +458,6 @@ class QuotaIndicator extends PanelMenu.Button {
         this._session = new Soup.Session({ timeout: HTTP_TIMEOUT_SEC });
 
         this._panelBox = new St.BoxLayout({
-            orientation: Clutter.Orientation.HORIZONTAL,
             style_class: 'tokens-panel-box',
             y_align: Clutter.ActorAlign.CENTER,
         });
@@ -537,7 +543,6 @@ class QuotaIndicator extends PanelMenu.Button {
 
     _mkPanelService(iconName) {
         const box = new St.BoxLayout({
-            orientation: Clutter.Orientation.HORIZONTAL,
             style_class: 'tokens-panel-svc',
             y_align: Clutter.ActorAlign.CENTER,
         });
@@ -647,7 +652,7 @@ class QuotaIndicator extends PanelMenu.Button {
     _renderClaude(data, err) {
         this._claudeSection.removeAll();
 
-        const wrap = new St.BoxLayout({ orientation: Clutter.Orientation.VERTICAL, style_class: 'tokens-popup-section' });
+        const wrap = makeVerticalBox('tokens-popup-section');
 
         const metaParts = [];
         const plan = fmtPlan(data?.oauth);
@@ -737,7 +742,7 @@ class QuotaIndicator extends PanelMenu.Button {
 
     _renderCodex(data, err) {
         this._codexSection.removeAll();
-        const wrap = new St.BoxLayout({ orientation: Clutter.Orientation.VERTICAL, style_class: 'tokens-popup-section' });
+        const wrap = makeVerticalBox('tokens-popup-section');
 
         const usage = data?.usage;
         const metaParts = [];

@@ -47,7 +47,7 @@ GNOME Shell extension that shows your **Claude Code** and **Codex** (OpenAI) tok
 
 ### 요구사항
 
-- GNOME Shell 45 ~ 50 (ESM imports, `Extension` 베이스 클래스)
+- GNOME Shell 45 ~ 51 (ESM imports, `Extension` 베이스 클래스)
 - libsoup 3
 - `~/.claude/.credentials.json` 의 OAuth 액세스 토큰 (Claude Code 한 번이라도 로그인되어 있으면 됨)
 - Codex 사용량을 보려면 Codex CLI가 ChatGPT 계정으로 로그인되어 있어야 함 (`~/.codex/auth.json`)
@@ -125,7 +125,7 @@ Both responses are cached locally with a 15-minute TTL and refetched after expir
 
 ### Requirements
 
-- GNOME Shell 45 – 50 (ESM imports, `Extension` base class)
+- GNOME Shell 45 – 51 (ESM imports, `Extension` base class)
 - libsoup 3
 - An OAuth access token in `~/.claude/.credentials.json` (logging into Claude Code once is enough)
 - For Codex usage, the Codex CLI must be logged in with a ChatGPT account (`~/.codex/auth.json`)
