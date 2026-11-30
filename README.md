@@ -36,11 +36,14 @@ GNOME Shell extension that shows your **Claude Code** and **Codex** (OpenAI) tok
   resets 07-29 11:35 · in 4d 2h
   …
   Refresh now
+  Update CLIs
 ```
 
 `cswap list --json`이 등록된 계정을 반환하면 상단의 Claude 사용률은 **활성 계정**을 기준으로 합니다. 팝업에는 계정별 사용률이 표시되며, 현재 계정에는 `Active`가 붙습니다. 계정 행을 펼치면 시간대별·모델별 한도와 초기화 시각을 확인할 수 있습니다. 활성 계정이 없으면 패널에 `—`가 표시됩니다.
 
 확장은 1분마다, 또는 `Refresh now`를 누르면 cswap 목록을 다시 읽습니다. 계정별 사용량의 갱신 주기는 cswap이 관리합니다. cswap이 없거나 목록이 비어 있거나 조회에 실패하면 기존 Claude 단일 계정 API와 캐시를 사용합니다.
+
+`Update CLIs`를 누르면 홈 디렉터리에서 `claude update`와 `npm install -g @openai/codex@latest`가 각각 실행됩니다. 메뉴를 다시 열면 두 명령의 진행 상태와 결과를 볼 수 있습니다.
 
 ### 데이터 출처
 
@@ -123,6 +126,8 @@ Click for the full breakdown — see ASCII mock above. Each window row shows the
 When `cswap list --json` returns managed accounts, the Claude panel shows the **active account’s** utilization (`—` if none is active). The menu lists each account’s utilization and marks the current one `Active`. Expand an account to see its windows, model-specific limits and reset times.
 
 The extension rereads the list every minute and on `Refresh now`. cswap manages the freshness of its usage readings. If cswap is missing, has no accounts, or fails to return a usable list, the extension uses the existing single-account Claude API and cache.
+
+Select `Update CLIs` to run `claude update` and `npm install -g @openai/codex@latest` independently from your home directory. Reopen the menu to see each command’s progress and result.
 
 ### Where the data comes from
 

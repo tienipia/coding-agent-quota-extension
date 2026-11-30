@@ -13,6 +13,7 @@ import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 Gio._promisify(Gio.File.prototype, 'load_contents_async');
 Gio._promisify(Gio.File.prototype, 'replace_contents_async');
 Gio._promisify(Gio.Subprocess.prototype, 'communicate_utf8_async');
+Gio._promisify(Gio.Subprocess.prototype, 'wait_async');
 
 const REFRESH_SEC = 60;
 const CLAUDE_TTL_MS = 15 * 60 * 1000;
@@ -21,6 +22,10 @@ const HTTP_TIMEOUT_SEC = 15;
 const CSWAP_TIMEOUT_SEC = 20;
 
 const HOME = GLib.get_home_dir();
+const CLI_UPDATES = [
+    { name: 'Claude Code', argv: ['claude', 'update'] },
+    { name: 'Codex', argv: ['npm', 'install', '-g', '@openai/codex@latest'] },
+];
 const CACHE_DIR = GLib.build_filenamev([
     GLib.get_user_cache_dir(), 'coding-agent-quota',
 ]);
@@ -534,11 +539,35 @@ function makeCswapAccountDetails(account) {
     return wrap;
 }
 
+// ---------- CLI updates ----------
+
+async function runCliUpdate(argv) {
+    try {
+        const launcher = new Gio.SubprocessLauncher({
+            flags: Gio.SubprocessFlags.SEARCH_PATH_FROM_ENVP | Gio.SubprocessFlags.STDOUT_SILENCE,
+        });
+        launcher.set_cwd(HOME);
+        // Native Claude installs in ~/.local/bin even when the desktop PATH omits it.
+        const path = GLib.getenv('PATH') || '/usr/local/bin:/usr/bin:/bin';
+        launcher.setenv('PATH', `${path}:${HOME}/.local/bin`, true);
+        const child = launcher.spawnv(argv);
+        await child.wait_async(null);
+        if (child.get_successful()) return 'Complete';
+        if (child.get_if_signaled()) return `Stopped (signal ${child.get_term_sig()})`;
+        return `Failed (exit ${child.get_exit_status()})`;
+    } catch (e) {
+        console.warn(`coding-agent-quota: ${argv[0]} update failed: ${e.message}`);
+        if (e.matches?.(GLib.spawn_error_quark(), GLib.SpawnError.NOENT))
+            return `${argv[0]} not found`;
+        return `Could not run ${argv[0]}`;
+    }
+}
+
 // ---------- indicator ----------
 
 const QuotaIndicator = GObject.registerClass(
 class QuotaIndicator extends PanelMenu.Button {
-    _init(extPath) {
+    _init(extPath, onUpdateClis) {
         super._init(0.0, 'Coding Agent Quota', false);
 
         this._extPath = extPath;
@@ -563,7 +592,7 @@ class QuotaIndicator extends PanelMenu.Button {
         });
         this._panelBox.add_child(this._placeholder);
 
-        this._buildMenu();
+        this._buildMenu(onUpdateClis);
 
         // Fire-and-forget async setup; UI populates as it completes.
         this._setupAsync().catch(e => {
@@ -667,7 +696,7 @@ class QuotaIndicator extends PanelMenu.Button {
         svc.pct.add_style_class_name(severityClass(value, 'tokens-panel-pct'));
     }
 
-    _buildMenu() {
+    _buildMenu(onUpdateClis) {
         this._claudeSection = new PopupMenu.PopupMenuSection();
         this.menu.addMenuItem(this._claudeSection);
 
@@ -685,6 +714,22 @@ class QuotaIndicator extends PanelMenu.Button {
             });
         });
         this.menu.addMenuItem(refreshItem);
+        this._updateItem = this.menu.addAction('Update CLIs', onUpdateClis);
+        this._updateSection = new PopupMenu.PopupMenuSection();
+        this.menu.addMenuItem(this._updateSection);
+    }
+
+    renderCliUpdates(updates) {
+        const running = updates.some(update => update.status === null);
+        this._updateItem.setSensitive(!running);
+        this._updateItem.label.text = running ? 'Updating CLIs…' : 'Update CLIs';
+        this._updateSection.removeAll();
+        for (const { name, status } of updates) {
+            const row = new PopupMenu.PopupMenuItem(`${name} · ${status ?? 'Updating…'}`, {
+                reactive: false, can_focus: false,
+            });
+            this._updateSection.addMenuItem(row);
+        }
     }
 
     async _refresh(force) {
@@ -962,8 +1007,22 @@ class QuotaIndicator extends PanelMenu.Button {
 
 export default class QuotaExtension extends Extension {
     enable() {
-        this._indicator = new QuotaIndicator(this.path);
+        this._indicator = new QuotaIndicator(this.path, () => this._updateClis());
+        if (this._cliUpdates) this._indicator.renderCliUpdates(this._cliUpdates);
         Main.panel.addToStatusArea(this.uuid, this._indicator);
+    }
+
+    _updateClis() {
+        // A screen lock can destroy the indicator while a package install is running.
+        if (this._cliUpdates?.some(update => update.status === null)) return;
+        this._cliUpdates = CLI_UPDATES.map(command => ({ ...command, status: null }));
+        this._indicator.renderCliUpdates(this._cliUpdates);
+        for (const update of this._cliUpdates) {
+            runCliUpdate(update.argv).then(status => {
+                update.status = status;
+                this._indicator?.renderCliUpdates(this._cliUpdates);
+            });
+        }
     }
 
     disable() {
