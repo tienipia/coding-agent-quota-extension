@@ -12,11 +12,13 @@ import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 
 Gio._promisify(Gio.File.prototype, 'load_contents_async');
 Gio._promisify(Gio.File.prototype, 'replace_contents_async');
+Gio._promisify(Gio.Subprocess.prototype, 'communicate_utf8_async');
 
 const REFRESH_SEC = 60;
 const CLAUDE_TTL_MS = 15 * 60 * 1000;
 const CODEX_TTL_MS = 15 * 60 * 1000;
 const HTTP_TIMEOUT_SEC = 15;
+const CSWAP_TIMEOUT_SEC = 20;
 
 const HOME = GLib.get_home_dir();
 const CACHE_DIR = GLib.build_filenamev([
@@ -119,6 +121,61 @@ function sendJsonRequest(session, msg) {
 }
 
 // ---------- Claude Code data ----------
+
+function parseCswapList(text) {
+    const list = JSON.parse(text);
+    if (list?.schemaVersion !== 1 || !Array.isArray(list.accounts) ||
+        !list.accounts.length || !list.accounts.every(a => Number.isInteger(a?.number) && a.number > 0))
+        return null;
+
+    const activeNumber = list.activeAccountNumber ?? list.accounts.find(a => a.active === true)?.number;
+    return list.accounts.map(account => {
+        const usage = account.usage ?? account.lastGoodUsage;
+        const windows = [['5 hours', usage?.fiveHour], ['Weekly', usage?.sevenDay]];
+        if (Array.isArray(usage?.scoped)) {
+            for (const w of usage.scoped)
+                windows.push([w?.name ? `Weekly · ${w.name}` : 'Weekly · model', w]);
+        }
+        const rows = windows.filter(([, w]) => Number.isFinite(w?.pct));
+        const status = typeof account.usageStatus === 'string' ? account.usageStatus : 'unavailable';
+        return {
+            number: account.number,
+            name: account.alias || account.email || `Account ${account.number}`,
+            active: account.number === activeNumber,
+            disabled: account.disabled === true,
+            plan: account.plan?.label,
+            fetchedAt: Date.parse(account.usage ? account.usageFetchedAt : account.lastGoodFetchedAt),
+            status,
+            rows,
+            percent: rows.length ? Math.max(...rows.map(([, w]) => w.pct)) : null,
+            spend: usage?.spend,
+        };
+    });
+}
+
+async function readCswapAccounts(cancellable) {
+    // GNOME Shell's PATH can omit the user bin directory used by pipx and uv.
+    const executable = GLib.find_program_in_path('cswap') ?? `${HOME}/.local/bin/cswap`;
+    let process;
+    let timeoutId;
+    try {
+        process = Gio.Subprocess.new([executable, 'list', '--json'],
+            Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
+        timeoutId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, CSWAP_TIMEOUT_SEC, () => {
+            timeoutId = 0;
+            cancellable.cancel();
+            return GLib.SOURCE_REMOVE;
+        });
+        const [stdout] = await process.communicate_utf8_async(null, cancellable);
+        return process.get_successful() ? parseCswapList(stdout) : null;
+    } catch {
+        // Optional source: missing executable, failed command, or unusable JSON.
+        return null;
+    } finally {
+        if (timeoutId) GLib.Source.remove(timeoutId);
+        if (cancellable.is_cancelled()) process?.force_exit();
+    }
+}
 
 async function loadClaudeOauth() {
     return (await loadJson(`${HOME}/.claude/.credentials.json`))?.claudeAiOauth ?? null;
@@ -442,6 +499,41 @@ function addCustomItem(section, child) {
     section.addMenuItem(item);
 }
 
+function makeCswapAccountDetails(account) {
+    const wrap = makeVerticalBox('tokens-popup-section');
+    const now = Date.now();
+    const meta = [account.plan];
+    if (Number.isFinite(account.fetchedAt))
+        meta.push(`cached ${fmtAge(Math.max(0, now - account.fetchedAt))}`);
+    if (meta.some(Boolean)) {
+        wrap.add_child(new St.Label({
+            text: meta.filter(Boolean).join(' · '), style_class: 'tokens-svc-header-meta',
+        }));
+    }
+    if (account.status !== 'ok') {
+        wrap.add_child(new St.Label({
+            text: `Usage: ${account.status.replaceAll('_', ' ')}`, style_class: 'tokens-warn',
+        }));
+    }
+    for (const [label, w] of account.rows) {
+        const reset = Date.parse(w.resetsAt);
+        wrap.add_child(makeWindowRow(label, w.pct, Number.isFinite(reset) ? new Date(reset) : null, now));
+    }
+    const spend = account.spend;
+    if (Number.isFinite(spend?.pct)) {
+        wrap.add_child(makeWindowRow('Extra usage', spend.pct, null, now));
+        if (Number.isFinite(spend.used) && Number.isFinite(spend.limit)) {
+            wrap.add_child(new St.Label({
+                text: `${spend.used.toFixed(2)} / ${spend.limit.toFixed(2)} ${spend.currency ?? ''}`.trim(),
+                style_class: 'tokens-extra',
+            }));
+        }
+    } else if (!account.rows.length && account.status === 'ok') {
+        wrap.add_child(new St.Label({ text: 'no usage windows reported', style_class: 'tokens-empty' }));
+    }
+    return wrap;
+}
+
 // ---------- indicator ----------
 
 const QuotaIndicator = GObject.registerClass(
@@ -607,7 +699,7 @@ class QuotaIndicator extends PanelMenu.Button {
             }
 
             const [claudeRes, codexRes] = await Promise.allSettled([
-                getClaudeUsage(this._session, force),
+                this._getClaudeData(force),
                 getCodexUsage(this._session, force),
             ]);
             if (this._destroyed) return;
@@ -619,7 +711,7 @@ class QuotaIndicator extends PanelMenu.Button {
             const codexErr = codexRes.status === 'rejected'
                 ? (codexRes.reason?.message ?? String(codexRes.reason)) : null;
 
-            this._renderPanel(claudeData?.usage, codexData?.usage, claudeErr, codexErr);
+            this._renderPanel(claudeData, codexData?.usage, claudeErr, codexErr);
             this._renderClaude(claudeData, claudeErr);
             this._renderCodex(codexData, codexErr);
         } finally {
@@ -627,13 +719,24 @@ class QuotaIndicator extends PanelMenu.Button {
         }
     }
 
-    _renderPanel(claude, codexUsage, claudeErr, codexErr) {
+    async _getClaudeData(force) {
+        this._cswapCancellable = new Gio.Cancellable();
+        const accounts = await readCswapAccounts(this._cswapCancellable);
+        this._cswapCancellable = null;
+        if (this._destroyed) return null;
+        if (accounts) return { accounts };
+        return getClaudeUsage(this._session, force);
+    }
+
+    _renderPanel(claudeData, codexUsage, claudeErr, codexErr) {
         if (!this._claudePanel || !this._codexPanel) return;
         const worst = (...vals) => {
             const xs = vals.filter(v => v != null);
             return xs.length ? Math.max(...xs) : null;
         };
-        let cc = null;
+        const active = claudeData?.accounts?.find(a => a.active);
+        let cc = active?.percent ?? null;
+        const claude = claudeData?.usage;
         if (claude) {
             const limitPcts = Array.isArray(claude.limits)
                 ? claude.limits.map(l => l?.percent) : [];
@@ -645,14 +748,37 @@ class QuotaIndicator extends PanelMenu.Button {
         const cx = rl
             ? worst(rl.primary_window?.used_percent, rl.secondary_window?.used_percent)
             : null;
-        this._setPanelPct(this._claudePanel, cc, !!claudeErr);
+        const activeError = active && cc == null &&
+            !['ok', 'no_credentials', 'api_key'].includes(active.status);
+        this._setPanelPct(this._claudePanel, cc, !!claudeErr || activeError);
         this._setPanelPct(this._codexPanel, cx, !!codexErr);
     }
 
     _renderClaude(data, err) {
+        const expanded = this._cswapItems?.find(item => item.menu.isOpen)?.accountNumber;
+        this._cswapItems = [];
         this._claudeSection.removeAll();
 
         const wrap = makeVerticalBox('tokens-popup-section');
+
+        if (data?.accounts) {
+            const meta = data.accounts.some(a => a.active) ? '' : 'No active account';
+            wrap.add_child(makeServiceHeader(
+                this._mkIcon('claude', HEADER_ICON_PX, 'tokens-svc-header-icon'), 'Claude Code', meta));
+            addCustomItem(this._claudeSection, wrap);
+            for (const account of data.accounts) {
+                const label = [`#${account.number} ${account.name}`, account.active && 'Active',
+                    account.disabled && 'Disabled', account.percent != null && pct(account.percent)]
+                    .filter(Boolean).join(' · ');
+                const item = new PopupMenu.PopupSubMenuMenuItem(label);
+                item.accountNumber = account.number;
+                this._cswapItems.push(item);
+                this._claudeSection.addMenuItem(item);
+                addCustomItem(item.menu, makeCswapAccountDetails(account));
+                if (account.number === expanded) item.menu.open();
+            }
+            return;
+        }
 
         const metaParts = [];
         const plan = fmtPlan(data?.oauth);
@@ -821,6 +947,7 @@ class QuotaIndicator extends PanelMenu.Button {
 
     destroy() {
         this._destroyed = true;
+        this._cswapCancellable?.cancel();
         if (this._timer) {
             GLib.source_remove(this._timer);
             this._timer = null;

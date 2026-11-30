@@ -38,6 +38,10 @@ GNOME Shell extension that shows your **Claude Code** and **Codex** (OpenAI) tok
   Refresh now
 ```
 
+`cswap list --json`이 등록된 계정을 반환하면 상단의 Claude 사용률은 **활성 계정**을 기준으로 합니다. 팝업에는 계정별 사용률이 표시되며, 현재 계정에는 `Active`가 붙습니다. 계정 행을 펼치면 시간대별·모델별 한도와 초기화 시각을 확인할 수 있습니다. 활성 계정이 없으면 패널에 `—`가 표시됩니다.
+
+확장은 1분마다, 또는 `Refresh now`를 누르면 cswap 목록을 다시 읽습니다. 계정별 사용량의 갱신 주기는 cswap이 관리합니다. cswap이 없거나 목록이 비어 있거나 조회에 실패하면 기존 Claude 단일 계정 API와 캐시를 사용합니다.
+
 ### 데이터 출처
 
 - **Claude Code**: Anthropic의 `/api/oauth/usage` 엔드포인트 (Claude Code CLI가 자체적으로 `/usage` 표시할 때 쓰는 그 엔드포인트). **토큰을 소모하지 않습니다.** 응답의 `limits` 배열(모델별 주간 한도 포함)을 우선 렌더링.
@@ -115,6 +119,10 @@ Top panel:
 The number next to each service is the **worst utilization across that service's rate-limit windows**. Color is green under 50%, orange 50–80%, red 80%+. `!` shown on auth error.
 
 Click for the full breakdown — see ASCII mock above. Each window row shows the utilization bar, exact reset timestamp, and countdown to reset.
+
+When `cswap list --json` returns managed accounts, the Claude panel shows the **active account’s** utilization (`—` if none is active). The menu lists each account’s utilization and marks the current one `Active`. Expand an account to see its windows, model-specific limits and reset times.
+
+The extension rereads the list every minute and on `Refresh now`. cswap manages the freshness of its usage readings. If cswap is missing, has no accounts, or fails to return a usable list, the extension uses the existing single-account Claude API and cache.
 
 ### Where the data comes from
 
