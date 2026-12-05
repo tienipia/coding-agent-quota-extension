@@ -117,3 +117,25 @@
     color: #ffb74d;
     font-size: 9pt;
 }
+
+.tokens-cli-list {
+    spacing: 2px;
+    min-width: 340px;
+}
+
+.tokens-cli-name {
+    font-size: 10pt;
+    min-width: 96px;
+}
+
+.tokens-cli-version {
+    font-size: 10pt;
+    color: rgba(255, 255, 255, 0.65);
+    font-feature-settings: "tnum";
+}
+
+.tokens-cli-status {
+    font-size: 9pt;
+    color: rgba(255, 255, 255, 0.65);
+    padding-left: 8px;
+}

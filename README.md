@@ -43,7 +43,16 @@ GNOME Shell extension that shows your **Claude Code** and **Codex** (OpenAI) tok
 
 확장은 1분마다, 또는 `Refresh now`를 누르면 cswap 목록을 다시 읽습니다. 계정별 사용량의 갱신 주기는 cswap이 관리합니다. cswap이 없거나 목록이 비어 있거나 조회에 실패하면 기존 Claude 단일 계정 API와 캐시를 사용합니다.
 
-`Update CLIs`를 누르면 홈 디렉터리에서 `claude update`와 `npm install -g @openai/codex@latest`가 각각 실행됩니다. 메뉴를 다시 열면 두 명령의 진행 상태와 결과를 볼 수 있습니다.
+Claude 헤더에는 `~/.claude/settings.json`의 `model` 값으로 선택된 모델(예: `Opus`, `Opus 5.5`, 미설정 시 `Default`)이 표시됩니다.
+
+메뉴 하단에는 Claude Code, Codex, cswap, RTK의 설치 버전이 표시됩니다. 버전은 확장이 켜질 때와 메뉴를 열 때(최대 10분에 한 번) 다시 확인합니다. `Update CLIs`를 누르면 홈 디렉터리에서 다음 명령이 각각 실행됩니다.
+
+- Claude Code: `claude update`
+- Codex: `npm install -g @openai/codex@latest`
+- cswap: `uv tool upgrade claude-swap`
+- RTK: 공식 `install.sh`(`https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/install.sh`)를 끝까지 내려받은 뒤 `sh`로 실행합니다. 다운로드가 실패하면 실패로 표시됩니다.
+
+각 행에 진행 상태와 결과(`Up to date`, `Updated from <이전 버전>`, 실패 사유)가 표시됩니다.
 
 ### 데이터 출처
 
@@ -127,7 +136,16 @@ When `cswap list --json` returns managed accounts, the Claude panel shows the **
 
 The extension rereads the list every minute and on `Refresh now`. cswap manages the freshness of its usage readings. If cswap is missing, has no accounts, or fails to return a usable list, the extension uses the existing single-account Claude API and cache.
 
-Select `Update CLIs` to run `claude update` and `npm install -g @openai/codex@latest` independently from your home directory. Reopen the menu to see each command’s progress and result.
+The Claude header shows the model selected in `~/.claude/settings.json` (`model`, e.g. `Opus`, `Opus 5.5`; `Default` when unset).
+
+The bottom of the menu lists the installed versions of Claude Code, Codex, cswap and RTK, rechecked when the extension starts and on menu open (at most every 10 minutes). Select `Update CLIs` to run these independently from your home directory:
+
+- Claude Code: `claude update`
+- Codex: `npm install -g @openai/codex@latest`
+- cswap: `uv tool upgrade claude-swap`
+- RTK: downloads the official `install.sh` (`https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/install.sh`) in full, then runs it with `sh`; a failed download is reported as a failure.
+
+Each row shows progress and the result (`Up to date`, `Updated from <old version>`, or the failure).
 
 ### Where the data comes from
 

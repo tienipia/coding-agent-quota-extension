@@ -153,6 +153,8 @@ Popup:
 - Warning lines (orange, cache-fallback states): `refresh failed: ...`, ``token expired — run `claude`/`codex` to refresh`` (via refresh-failed line), `rate limit reached (...)`, `spend limit reached` (Codex).
 - Severity classes applied to both pct text and bar fill.
 - `Refresh now` action item at bottom.
+- Claude header meta leads with the Claude Code model from `~/.claude/settings.json` → `model` (`fmtClaudeModel`; `Default` when unset), in both cswap and single-account modes.
+- `Update CLIs` item + tool list (`CLI_TOOLS`: Claude Code, Codex, cswap, RTK). Each row: name, installed version (`readCliVersion` — first semver token of `versionArgv` output; Codex via `npm ls -g --json` + `parseVersion`, because its global bin dir is often off the shell PATH and the plain `npm ls` output starts with the install path, which under nvm contains the Node version), status. Tool state lives on the `Extension` object so a running update survives screen-lock indicator rebuilds; versions recheck on enable and on menu open (`VERSION_RECHECK_MS`, 10 min). Updates run under coreutils `timeout -k 10 600` (own process group, so stalled curl/npm grandchildren die; exit 124/137 → `Timed out`, 127 → `<cmd> not found`) with a GLib backstop timer, so a hung update can never leave `status === null` and block later updates. RTK updates run its upstream `install.sh` (installs to `~/.local/bin`) as `s=$(curl -fsSL …) && printf '%s\n' "$s" | sh` — never plain `curl | sh`, whose exit status is `sh`'s, so a failed or truncated download would report success.
 
 ## Conventions
 

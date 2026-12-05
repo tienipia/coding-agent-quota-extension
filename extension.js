@@ -20,11 +20,34 @@ const CLAUDE_TTL_MS = 15 * 60 * 1000;
 const CODEX_TTL_MS = 15 * 60 * 1000;
 const HTTP_TIMEOUT_SEC = 15;
 const CSWAP_TIMEOUT_SEC = 20;
+const VERSION_TIMEOUT_SEC = 20;
+const UPDATE_TIMEOUT_SEC = 10 * 60;
+const VERSION_RECHECK_MS = 10 * 60 * 1000;
 
 const HOME = GLib.get_home_dir();
-const CLI_UPDATES = [
-    { name: 'Claude Code', argv: ['claude', 'update'] },
-    { name: 'Codex', argv: ['npm', 'install', '-g', '@openai/codex@latest'] },
+// `versionArgv` output is scanned for the first semver-looking token unless the
+// tool has its own `parseVersion`. Codex is queried through npm because its
+// global bin dir is often missing from the shell's PATH, while npm itself lives
+// in /usr/bin; its JSON output is read directly because the plain output starts
+// with the install path, which can itself contain a version (nvm: .../node/v22.15.0/lib).
+const CLI_TOOLS = [
+    { name: 'Claude Code', argv: ['claude', 'update'], versionArgv: ['claude', '--version'] },
+    {
+        name: 'Codex',
+        argv: ['npm', 'install', '-g', '@openai/codex@latest'],
+        versionArgv: ['npm', 'ls', '-g', '--depth=0', '--json', '@openai/codex'],
+        parseVersion: stdout => JSON.parse(stdout)?.dependencies?.['@openai/codex']?.version ?? null,
+    },
+    { name: 'cswap', argv: ['uv', 'tool', 'upgrade', 'claude-swap'], versionArgv: ['cswap', '--version'] },
+    {
+        name: 'RTK',
+        // Download fully before running: in `curl | sh` a failed or truncated
+        // download still exits 0 (or runs a partial script).
+        argv: ['sh', '-c',
+            's=$(curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/install.sh) && ' +
+            'printf "%s\\n" "$s" | sh'],
+        versionArgv: ['rtk', '--version'],
+    },
 ];
 const CACHE_DIR = GLib.build_filenamev([
     GLib.get_user_cache_dir(), 'coding-agent-quota',
@@ -407,6 +430,17 @@ function codexResetDate(w, nowMs) {
     return null;
 }
 
+// `model` from ~/.claude/settings.json: an alias (`opus`, `opus[1m]`, `opusplan`)
+// or a full id (`claude-opus-5-5`). Unset means Claude Code's default model.
+function fmtClaudeModel(model) {
+    if (typeof model !== 'string' || !model.trim()) return 'Default';
+    const cap = w => w.charAt(0).toUpperCase() + w.slice(1);
+    const id = model.trim().match(/^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-|\[|$)/i);
+    const suffix = /\[1m\]$/i.test(model) ? ' 1M' : '';
+    if (id) return `${cap(id[1])} ${id[2]}${id[3] ? `.${id[3]}` : ''}${suffix}`;
+    return cap(model.trim().replace(/\[1m\]$/i, '').replace(/plan$/i, ' Plan')) + suffix;
+}
+
 function fmtCodexPlan(planType) {
     if (!planType) return '';
     return planType[0].toUpperCase() + planType.slice(1);
@@ -541,26 +575,87 @@ function makeCswapAccountDetails(account) {
 
 // ---------- CLI updates ----------
 
-async function runCliUpdate(argv) {
+function makeCliLauncher(flags) {
+    const launcher = new Gio.SubprocessLauncher({
+        flags: Gio.SubprocessFlags.SEARCH_PATH_FROM_ENVP | flags,
+    });
+    launcher.set_cwd(HOME);
+    // Native Claude, uv tools and RTK install in ~/.local/bin even when the
+    // desktop PATH omits it.
+    const path = GLib.getenv('PATH') || '/usr/local/bin:/usr/bin:/bin';
+    launcher.setenv('PATH', `${path}:${HOME}/.local/bin`, true);
+    return launcher;
+}
+
+async function readCliVersion({ versionArgv: argv, parseVersion }) {
+    const cancellable = new Gio.Cancellable();
+    let child;
+    let timeoutId;
     try {
-        const launcher = new Gio.SubprocessLauncher({
-            flags: Gio.SubprocessFlags.SEARCH_PATH_FROM_ENVP | Gio.SubprocessFlags.STDOUT_SILENCE,
+        child = makeCliLauncher(Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE)
+            .spawnv(argv);
+        timeoutId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, VERSION_TIMEOUT_SEC, () => {
+            timeoutId = 0;
+            cancellable.cancel();
+            return GLib.SOURCE_REMOVE;
         });
-        launcher.set_cwd(HOME);
-        // Native Claude installs in ~/.local/bin even when the desktop PATH omits it.
-        const path = GLib.getenv('PATH') || '/usr/local/bin:/usr/bin:/bin';
-        launcher.setenv('PATH', `${path}:${HOME}/.local/bin`, true);
-        const child = launcher.spawnv(argv);
-        await child.wait_async(null);
+        const [stdout] = await child.communicate_utf8_async(null, cancellable);
+        if (!child.get_successful()) return null;
+        if (parseVersion) return parseVersion(stdout ?? '');
+        return stdout?.match(/\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?/)?.[0] ?? null;
+    } catch {
+        // Missing executable, unusable output or timeout: shown as "not installed".
+        return null;
+    } finally {
+        if (timeoutId) GLib.Source.remove(timeoutId);
+        if (cancellable.is_cancelled()) child?.force_exit();
+    }
+}
+
+// A hung update (stalled download, stuck installer) would otherwise leave the
+// tool "Updating…" and block every later update until the shell restarts.
+// coreutils `timeout` runs the command in its own process group and signals
+// the whole group, so curl/npm grandchildren die too; the GLib timer is only a
+// backstop in case `timeout` itself does not return.
+async function runCliUpdate(argv) {
+    const cancellable = new Gio.Cancellable();
+    let child;
+    let timeoutId;
+    try {
+        child = makeCliLauncher(Gio.SubprocessFlags.STDOUT_SILENCE).spawnv(
+            ['timeout', '-k', '10', String(UPDATE_TIMEOUT_SEC), ...argv]);
+        timeoutId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, UPDATE_TIMEOUT_SEC + 30, () => {
+            timeoutId = 0;
+            cancellable.cancel();
+            return GLib.SOURCE_REMOVE;
+        });
+        await child.wait_async(cancellable);
         if (child.get_successful()) return 'Complete';
         if (child.get_if_signaled()) return `Stopped (signal ${child.get_term_sig()})`;
-        return `Failed (exit ${child.get_exit_status()})`;
+        const code = child.get_exit_status();
+        if (code === 124 || code === 137) return 'Timed out';
+        if (code === 127) return `${argv[0]} not found`;
+        return `Failed (exit ${code})`;
     } catch (e) {
+        if (cancellable.is_cancelled()) return 'Timed out';
         console.warn(`coding-agent-quota: ${argv[0]} update failed: ${e.message}`);
         if (e.matches?.(GLib.spawn_error_quark(), GLib.SpawnError.NOENT))
-            return `${argv[0]} not found`;
+            return 'timeout not found';
         return `Could not run ${argv[0]}`;
+    } finally {
+        if (timeoutId) GLib.Source.remove(timeoutId);
+        if (cancellable.is_cancelled()) child?.force_exit();
     }
+}
+
+function fmtCliStatus(tool) {
+    if (tool.status === undefined) return '';
+    if (tool.status === null) return 'Updating…';
+    if (tool.status !== 'Complete') return tool.status;
+    if (!tool.previous) return 'Complete';
+    if (tool.previous && tool.version && tool.previous !== tool.version)
+        return `Updated from ${tool.previous}`;
+    return 'Up to date';
 }
 
 // ---------- indicator ----------
@@ -724,12 +819,28 @@ class QuotaIndicator extends PanelMenu.Button {
         this._updateItem.setSensitive(!running);
         this._updateItem.label.text = running ? 'Updating CLIs…' : 'Update CLIs';
         this._updateSection.removeAll();
-        for (const { name, status } of updates) {
-            const row = new PopupMenu.PopupMenuItem(`${name} · ${status ?? 'Updating…'}`, {
-                reactive: false, can_focus: false,
-            });
-            this._updateSection.addMenuItem(row);
+        const wrap = makeVerticalBox('tokens-cli-list');
+        for (const tool of updates) {
+            const row = new St.BoxLayout({ style_class: 'tokens-cli-row' });
+            row.add_child(new St.Label({ text: tool.name, style_class: 'tokens-cli-name' }));
+            const version = tool.version === undefined ? '…'
+                : tool.version ?? 'not installed';
+            row.add_child(new St.Label({
+                text: version,
+                style_class: tool.version ? 'tokens-cli-version' : 'tokens-cli-version tokens-empty',
+                x_expand: true,
+            }));
+            const status = fmtCliStatus(tool);
+            if (status) {
+                const failed = tool.status && tool.status !== 'Complete';
+                row.add_child(new St.Label({
+                    text: status,
+                    style_class: failed ? 'tokens-cli-status tokens-warn' : 'tokens-cli-status',
+                }));
+            }
+            wrap.add_child(row);
         }
+        addCustomItem(this._updateSection, wrap);
     }
 
     async _refresh(force) {
@@ -766,11 +877,15 @@ class QuotaIndicator extends PanelMenu.Button {
 
     async _getClaudeData(force) {
         this._cswapCancellable = new Gio.Cancellable();
-        const accounts = await readCswapAccounts(this._cswapCancellable);
+        const [accounts, settings] = await Promise.all([
+            readCswapAccounts(this._cswapCancellable),
+            loadJson(`${HOME}/.claude/settings.json`),
+        ]);
         this._cswapCancellable = null;
         if (this._destroyed) return null;
-        if (accounts) return { accounts };
-        return getClaudeUsage(this._session, force);
+        const model = fmtClaudeModel(settings?.model);
+        if (accounts) return { accounts, model };
+        return { ...await getClaudeUsage(this._session, force), model };
     }
 
     _renderPanel(claudeData, codexUsage, claudeErr, codexErr) {
@@ -807,7 +922,8 @@ class QuotaIndicator extends PanelMenu.Button {
         const wrap = makeVerticalBox('tokens-popup-section');
 
         if (data?.accounts) {
-            const meta = data.accounts.some(a => a.active) ? '' : 'No active account';
+            const meta = [data.model, !data.accounts.some(a => a.active) && 'No active account']
+                .filter(Boolean).join(' · ');
             wrap.add_child(makeServiceHeader(
                 this._mkIcon('claude', HEADER_ICON_PX, 'tokens-svc-header-icon'), 'Claude Code', meta));
             addCustomItem(this._claudeSection, wrap);
@@ -825,7 +941,7 @@ class QuotaIndicator extends PanelMenu.Button {
             return;
         }
 
-        const metaParts = [];
+        const metaParts = data?.model ? [data.model] : [];
         const plan = fmtPlan(data?.oauth);
         if (plan) metaParts.push(plan);
         if (data?.usage) {
@@ -1008,19 +1124,48 @@ class QuotaIndicator extends PanelMenu.Button {
 export default class QuotaExtension extends Extension {
     enable() {
         this._indicator = new QuotaIndicator(this.path, () => this._updateClis());
-        if (this._cliUpdates) this._indicator.renderCliUpdates(this._cliUpdates);
+        // Tool state outlives the indicator: a screen lock can destroy it while
+        // a package install is running.
+        this._cliTools ??= CLI_TOOLS.map(tool => ({ ...tool, version: undefined }));
+        this._renderCliTools();
+        this._indicator.menu.connect('open-state-changed', (_menu, open) => {
+            if (open) this._checkCliVersions();
+        });
         Main.panel.addToStatusArea(this.uuid, this._indicator);
+        this._checkCliVersions();
+    }
+
+    _renderCliTools() {
+        this._indicator?.renderCliUpdates(this._cliTools);
+    }
+
+    _checkCliVersions() {
+        // Claude Code auto-updates itself, so recheck occasionally on menu open.
+        const now = Date.now();
+        if (this._cliTools.some(tool => tool.status === null) ||
+            now - (this._versionsCheckedAt ?? 0) < VERSION_RECHECK_MS) return;
+        this._versionsCheckedAt = now;
+        for (const tool of this._cliTools) {
+            readCliVersion(tool).then(version => {
+                if (tool.status === null) return;
+                tool.version = version;
+                this._renderCliTools();
+            });
+        }
     }
 
     _updateClis() {
-        // A screen lock can destroy the indicator while a package install is running.
-        if (this._cliUpdates?.some(update => update.status === null)) return;
-        this._cliUpdates = CLI_UPDATES.map(command => ({ ...command, status: null }));
-        this._indicator.renderCliUpdates(this._cliUpdates);
-        for (const update of this._cliUpdates) {
-            runCliUpdate(update.argv).then(status => {
-                update.status = status;
-                this._indicator?.renderCliUpdates(this._cliUpdates);
+        if (this._cliTools.some(tool => tool.status === null)) return;
+        for (const tool of this._cliTools) {
+            tool.previous = tool.version;
+            tool.status = null;
+        }
+        this._renderCliTools();
+        for (const tool of this._cliTools) {
+            runCliUpdate(tool.argv).then(async status => {
+                tool.version = await readCliVersion(tool);
+                tool.status = status;
+                this._renderCliTools();
             });
         }
     }
