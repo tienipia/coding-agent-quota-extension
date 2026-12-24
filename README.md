@@ -37,15 +37,18 @@ GNOME Shell extension that shows your **Claude Code** and **Codex** (OpenAI) tok
   …
   Refresh now
   Update CLIs
+  Edit tool list…
 ```
 
 `cswap list --json`이 등록된 계정을 반환하면 상단의 Claude 사용률은 **활성 계정**을 기준으로 합니다. 팝업에는 계정별 사용률이 표시되며, 현재 계정에는 `Active`가 붙습니다. 계정 행을 펼치면 시간대별·모델별 한도와 초기화 시각을 확인할 수 있습니다. 활성 계정이 없으면 패널에 `—`가 표시됩니다.
+
+다른 계정으로 바꾸려면 계정 행을 펼쳐 `Switch to this account`를 누릅니다. `cswap switch <번호>`가 실행되고 결과는 알림으로 표시됩니다. 실행 중인 Claude Code 세션도 재시작 없이 다음 메시지부터 새 계정을 사용합니다.
 
 확장은 1분마다, 또는 `Refresh now`를 누르면 cswap 목록을 다시 읽습니다. 계정별 사용량의 갱신 주기는 cswap이 관리합니다. cswap이 없거나 목록이 비어 있거나 조회에 실패하면 기존 Claude 단일 계정 API와 캐시를 사용합니다.
 
 Claude 헤더에는 `~/.claude/settings.json`의 `model` 값으로 선택된 모델(예: `Opus`, `Opus 5.5`, 미설정 시 `Default`)이 표시됩니다.
 
-메뉴 하단에는 Claude Code, Codex, cswap, RTK의 설치 버전이 표시됩니다. 버전은 확장이 켜질 때와 메뉴를 열 때(최대 10분에 한 번) 다시 확인합니다. `Update CLIs`를 누르면 홈 디렉터리에서 다음 명령이 각각 실행됩니다.
+메뉴 하단에는 관리 대상 도구의 설치 버전이 표시됩니다. 버전은 확장이 켜질 때와 메뉴를 열 때(최대 10분에 한 번) 다시 확인합니다. `Update CLIs`를 누르면 홈 디렉터리에서 각 도구의 업데이트 명령이 실행됩니다. 기본 목록은 다음과 같습니다.
 
 - Claude Code: `claude update`
 - Codex: `npm install -g @openai/codex@latest`
@@ -53,6 +56,31 @@ Claude 헤더에는 `~/.claude/settings.json`의 `model` 값으로 선택된 모
 - RTK: 공식 `install.sh`(`https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/install.sh`)를 끝까지 내려받은 뒤 `sh`로 실행합니다. 다운로드가 실패하면 실패로 표시됩니다.
 
 각 행에 진행 상태와 결과(`Up to date`, `Updated from <이전 버전>`, 실패 사유)가 표시됩니다.
+
+#### 도구 목록 바꾸기
+
+`Edit tool list…`를 누르면 `~/.config/coding-agent-quota/config.json`이 기본 편집기로 열립니다. 파일이 없으면 기본 목록으로 만듭니다. 저장한 뒤 메뉴를 다시 열면 바로 반영되며, 셸을 재시작할 필요가 없습니다.
+
+```json
+{
+  "tools": [
+    { "name": "Claude Code", "update": ["claude", "update"], "version": ["claude", "--version"] },
+    {
+      "name": "Gemini CLI",
+      "update": "npm install -g @google/gemini-cli@latest",
+      "version": "npm ls -g --depth=0 @google/gemini-cli",
+      "versionPattern": "@google/gemini-cli@(\\S+)"
+    }
+  ]
+}
+```
+
+- `name`(필수): 표시 이름. 중복할 수 없습니다.
+- `update`(필수): 업데이트 명령. 인자 배열로 쓰거나, `sh -c`로 실행할 문자열로 씁니다.
+- `version`(선택): 버전 확인 명령. 형식은 `update`와 같습니다. 생략하면 버전 자리에 `—`가 표시됩니다.
+- `versionPattern`(선택): 버전을 찾을 정규식. 첫 번째 그룹이 버전입니다. 생략하면 출력에서 처음 나오는 `x.y.z`를 사용합니다. `npm ls` 출력은 설치 경로로 시작하고 그 경로에 Node 버전이 들어갈 수 있으므로, npm 패키지에는 지정하는 편이 안전합니다.
+
+업데이트는 목록 순서대로 하나씩 실행됩니다. 업데이트 중에 저장한 변경은 업데이트가 끝난 뒤 반영됩니다. 파일에 오류가 있으면 메뉴에 이유가 표시되고 마지막으로 정상이던 목록이 유지됩니다. 파일을 지우면 기본 목록으로 돌아갑니다.
 
 ### 데이터 출처
 
@@ -134,11 +162,13 @@ Click for the full breakdown — see ASCII mock above. Each window row shows the
 
 When `cswap list --json` returns managed accounts, the Claude panel shows the **active account’s** utilization (`—` if none is active). The menu lists each account’s utilization and marks the current one `Active`. Expand an account to see its windows, model-specific limits and reset times.
 
+To change accounts, expand one and select `Switch to this account`. This runs `cswap switch <number>` and reports the result as a notification. Running Claude Code sessions use the new account from their next message, without a restart.
+
 The extension rereads the list every minute and on `Refresh now`. cswap manages the freshness of its usage readings. If cswap is missing, has no accounts, or fails to return a usable list, the extension uses the existing single-account Claude API and cache.
 
 The Claude header shows the model selected in `~/.claude/settings.json` (`model`, e.g. `Opus`, `Opus 5.5`; `Default` when unset).
 
-The bottom of the menu lists the installed versions of Claude Code, Codex, cswap and RTK, rechecked when the extension starts and on menu open (at most every 10 minutes). Select `Update CLIs` to run these independently from your home directory:
+The bottom of the menu lists the installed versions of the managed tools, rechecked when the extension starts and on menu open (at most every 10 minutes). Select `Update CLIs` to run each tool's update command from your home directory. The default list is:
 
 - Claude Code: `claude update`
 - Codex: `npm install -g @openai/codex@latest`
@@ -146,6 +176,31 @@ The bottom of the menu lists the installed versions of Claude Code, Codex, cswap
 - RTK: downloads the official `install.sh` (`https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/install.sh`) in full, then runs it with `sh`; a failed download is reported as a failure.
 
 Each row shows progress and the result (`Up to date`, `Updated from <old version>`, or the failure).
+
+#### Changing the tool list
+
+`Edit tool list…` opens `~/.config/coding-agent-quota/config.json` in your default editor, creating it from the default list if needed. Save it and reopen the menu to apply the change; no shell restart is required.
+
+```json
+{
+  "tools": [
+    { "name": "Claude Code", "update": ["claude", "update"], "version": ["claude", "--version"] },
+    {
+      "name": "Gemini CLI",
+      "update": "npm install -g @google/gemini-cli@latest",
+      "version": "npm ls -g --depth=0 @google/gemini-cli",
+      "versionPattern": "@google/gemini-cli@(\\S+)"
+    }
+  ]
+}
+```
+
+- `name` (required): display name; must be unique.
+- `update` (required): the update command, as an argument array or a string run through `sh -c`.
+- `version` (optional): the version command, in the same format. Without it the version shows as `—`.
+- `versionPattern` (optional): a regex whose first group is the version. The default is the first `x.y.z` in the output. Set it for npm packages: `npm ls` output starts with the install path, which can contain the Node version.
+
+Updates run one at a time, in list order. Edits saved during an update apply once it finishes. If the file has an error, the menu shows the reason and keeps the last valid list. Delete the file to return to the defaults.
 
 ### Where the data comes from
 

@@ -12,6 +12,7 @@ import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 
 Gio._promisify(Gio.File.prototype, 'load_contents_async');
 Gio._promisify(Gio.File.prototype, 'replace_contents_async');
+Gio._promisify(Gio.File.prototype, 'make_directory_async');
 Gio._promisify(Gio.Subprocess.prototype, 'communicate_utf8_async');
 Gio._promisify(Gio.Subprocess.prototype, 'wait_async');
 
@@ -20,35 +21,45 @@ const CLAUDE_TTL_MS = 15 * 60 * 1000;
 const CODEX_TTL_MS = 15 * 60 * 1000;
 const HTTP_TIMEOUT_SEC = 15;
 const CSWAP_TIMEOUT_SEC = 20;
+const CSWAP_SWITCH_TIMEOUT_SEC = 60;
 const VERSION_TIMEOUT_SEC = 20;
 const UPDATE_TIMEOUT_SEC = 10 * 60;
 const VERSION_RECHECK_MS = 10 * 60 * 1000;
+const WAITING = 'Waiting…';
 
 const HOME = GLib.get_home_dir();
-// `versionArgv` output is scanned for the first semver-looking token unless the
-// tool has its own `parseVersion`. Codex is queried through npm because its
-// global bin dir is often missing from the shell's PATH, while npm itself lives
-// in /usr/bin; its JSON output is read directly because the plain output starts
-// with the install path, which can itself contain a version (nvm: .../node/v22.15.0/lib).
-const CLI_TOOLS = [
-    { name: 'Claude Code', argv: ['claude', 'update'], versionArgv: ['claude', '--version'] },
-    {
-        name: 'Codex',
-        argv: ['npm', 'install', '-g', '@openai/codex@latest'],
-        versionArgv: ['npm', 'ls', '-g', '--depth=0', '--json', '@openai/codex'],
-        parseVersion: stdout => JSON.parse(stdout)?.dependencies?.['@openai/codex']?.version ?? null,
-    },
-    { name: 'cswap', argv: ['uv', 'tool', 'upgrade', 'claude-swap'], versionArgv: ['cswap', '--version'] },
-    {
-        name: 'RTK',
-        // Download fully before running: in `curl | sh` a failed or truncated
-        // download still exits 0 (or runs a partial script).
-        argv: ['sh', '-c',
-            's=$(curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/install.sh) && ' +
-            'printf "%s\\n" "$s" | sh'],
-        versionArgv: ['rtk', '--version'],
-    },
-];
+// Tool list used until CONFIG_PATH exists, and the initial contents of that file.
+// Commands are an argv array, or a string run through `sh -c`. `version` output is
+// scanned for the first semver-looking token unless `versionPattern` (a regex whose
+// first group is the version) says otherwise.
+const DEFAULT_CONFIG = {
+    tools: [
+        { name: 'Claude Code', update: ['claude', 'update'], version: ['claude', '--version'] },
+        {
+            // Queried through npm because its global bin dir is often missing from
+            // the shell's PATH, while npm itself lives in /usr/bin. The pattern is
+            // needed because the output starts with the install path, which can
+            // itself contain a version (nvm: .../node/v22.15.0/lib).
+            name: 'Codex',
+            update: ['npm', 'install', '-g', '@openai/codex@latest'],
+            version: ['npm', 'ls', '-g', '--depth=0', '@openai/codex'],
+            versionPattern: '@openai/codex@(\\S+)',
+        },
+        { name: 'cswap', update: ['uv', 'tool', 'upgrade', 'claude-swap'], version: ['cswap', '--version'] },
+        {
+            name: 'RTK',
+            // Download fully before running: in `curl | sh` a failed or truncated
+            // download still exits 0 (or runs a partial script).
+            update: 's=$(curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/install.sh) && ' +
+                'printf "%s\\n" "$s" | sh',
+            version: ['rtk', '--version'],
+        },
+    ],
+};
+const DEFAULT_CONFIG_TEXT = `${JSON.stringify(DEFAULT_CONFIG, null, 2)}\n`;
+const CONFIG_PATH = GLib.build_filenamev([
+    GLib.get_user_config_dir(), 'coding-agent-quota', 'config.json',
+]);
 const CACHE_DIR = GLib.build_filenamev([
     GLib.get_user_cache_dir(), 'coding-agent-quota',
 ]);
@@ -80,6 +91,8 @@ const KNOWN_LIMIT_KINDS = {
 
 let _claudeBackoffUntil = 0;
 let _codexBackoffUntil = 0;
+// Set until the `cswap switch` process exits, even if nobody waits for it any more.
+let _switchProcess = null;
 
 // ---------- async file helpers ----------
 
@@ -168,6 +181,8 @@ function parseCswapList(text) {
         const status = typeof account.usageStatus === 'string' ? account.usageStatus : 'unavailable';
         return {
             number: account.number,
+            email: account.email,
+            organizationUuid: account.organizationUuid,
             name: account.alias || account.email || `Account ${account.number}`,
             active: account.number === activeNumber,
             disabled: account.disabled === true,
@@ -181,13 +196,18 @@ function parseCswapList(text) {
     });
 }
 
+// GNOME Shell's PATH can omit the user bin directory used by pipx and uv.
+function cswapPath() {
+    return GLib.find_program_in_path('cswap') ?? `${HOME}/.local/bin/cswap`;
+}
+
+// Cancelling or timing out only stops waiting: `cswap list` may be saving a
+// refreshed login, so it is never killed.
 async function readCswapAccounts(cancellable) {
-    // GNOME Shell's PATH can omit the user bin directory used by pipx and uv.
-    const executable = GLib.find_program_in_path('cswap') ?? `${HOME}/.local/bin/cswap`;
     let process;
     let timeoutId;
     try {
-        process = Gio.Subprocess.new([executable, 'list', '--json'],
+        process = Gio.Subprocess.new([cswapPath(), 'list', '--json'],
             Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
         timeoutId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, CSWAP_TIMEOUT_SEC, () => {
             timeoutId = 0;
@@ -201,8 +221,54 @@ async function readCswapAccounts(cancellable) {
         return null;
     } finally {
         if (timeoutId) GLib.Source.remove(timeoutId);
-        if (cancellable.is_cancelled()) process?.force_exit();
     }
+}
+
+function sameCswapAccount(a, b) {
+    return a.email === b.email && a.organizationUuid === b.organizationUuid;
+}
+
+// Resolves to cswap's result message and rejects with its error message. The
+// process is never killed, not even on timeout or indicator teardown: it may be
+// halfway through rewriting the live credentials.
+async function switchCswapAccount(account, cancellable) {
+    // Slot numbers can be reassigned (`cswap swap`, `cswap move`) after the menu
+    // was drawn, so look up the slot that holds the chosen account now.
+    const matches = (await readCswapAccounts(cancellable))?.filter(a => sameCswapAccount(a, account)) ?? [];
+    const target = matches.find(a => a.number === account.number) ??
+        (matches.length === 1 ? matches[0] : null);
+    if (!target || cancellable.is_cancelled())
+        throw new Error(`Could not confirm the slot of ${account.name}`);
+    if (_switchProcess) throw new Error('Another switch is still running');
+    const process = Gio.Subprocess.new([cswapPath(), 'switch', String(target.number), '--json'],
+        Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
+    _switchProcess = process;
+    process.wait_async(null).catch(() => {}).finally(() => {
+        _switchProcess = null;
+    });
+    let timeoutId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, CSWAP_SWITCH_TIMEOUT_SEC, () => {
+        timeoutId = 0;
+        cancellable.cancel();
+        return GLib.SOURCE_REMOVE;
+    });
+    let stdout;
+    try {
+        [stdout] = await process.communicate_utf8_async(null, cancellable);
+    } catch (e) {
+        throw cancellable.is_cancelled() ? new Error('cswap did not respond in time') : e;
+    } finally {
+        if (timeoutId) GLib.Source.remove(timeoutId);
+    }
+    let result = null;
+    try {
+        result = JSON.parse(stdout);
+    } catch {}
+    if (!process.get_successful() || !result || result.error)
+        throw new Error(result?.error?.message ?? 'cswap returned no usable result');
+    // The slot can still change between the lookup and the switch.
+    if (result.to?.email && account.email && result.to.email !== account.email)
+        throw new Error(`Switched to ${result.to.email} instead of ${account.name}`);
+    return [result.message, ...result.warnings ?? []].filter(Boolean).join('\n');
 }
 
 async function loadClaudeOauth() {
@@ -575,6 +641,56 @@ function makeCswapAccountDetails(account) {
 
 // ---------- CLI updates ----------
 
+// Null when the file does not exist; other read errors propagate so that they
+// are reported instead of silently falling back to the defaults.
+async function readConfigText() {
+    try {
+        const [contents] = await Gio.File.new_for_path(CONFIG_PATH).load_contents_async(null);
+        return new TextDecoder().decode(contents);
+    } catch (e) {
+        if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND)) return null;
+        throw e;
+    }
+}
+
+function parseToolConfig(text) {
+    const tools = JSON.parse(text)?.tools;
+    if (!Array.isArray(tools)) throw new Error('"tools" must be an array');
+    const names = new Set();
+    return tools.map((tool, i) => {
+        const fail = msg => {
+            throw new Error(`tools[${i}]: ${msg}`);
+        };
+        const command = key => {
+            const value = tool[key];
+            if (typeof value === 'string' && value.trim()) return ['sh', '-c', value];
+            if (Array.isArray(value) && value.length && value[0] &&
+                value.every(arg => typeof arg === 'string')) return value;
+            return fail(`"${key}" must be a command string or an array of strings`);
+        };
+        const name = typeof tool?.name === 'string' ? tool.name.trim() : '';
+        if (!name) fail('"name" is required');
+        if (names.has(name)) fail(`duplicate name "${name}"`);
+        names.add(name);
+        let versionPattern = null;
+        if (tool.versionPattern != null) {
+            if (typeof tool.versionPattern !== 'string' || !tool.versionPattern)
+                fail('"versionPattern" must be a non-empty string');
+            try {
+                versionPattern = new RegExp(tool.versionPattern);
+            } catch (e) {
+                fail(`"versionPattern": ${e.message}`);
+            }
+        }
+        return {
+            name,
+            updateArgv: command('update'),
+            versionArgv: tool.version == null ? null : command('version'),
+            versionPattern,
+        };
+    });
+}
+
 function makeCliLauncher(flags) {
     const launcher = new Gio.SubprocessLauncher({
         flags: Gio.SubprocessFlags.SEARCH_PATH_FROM_ENVP | flags,
@@ -587,22 +703,23 @@ function makeCliLauncher(flags) {
     return launcher;
 }
 
-async function readCliVersion({ versionArgv: argv, parseVersion }) {
+async function readCliVersion({ versionArgv: argv, versionPattern }) {
+    if (!argv) return null;
     const cancellable = new Gio.Cancellable();
     let child;
     let timeoutId;
     try {
         child = makeCliLauncher(Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE)
-            .spawnv(argv);
-        timeoutId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, VERSION_TIMEOUT_SEC, () => {
+            .spawnv(['timeout', '-k', '2', String(VERSION_TIMEOUT_SEC), ...argv]);
+        timeoutId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, VERSION_TIMEOUT_SEC + 5, () => {
             timeoutId = 0;
             cancellable.cancel();
             return GLib.SOURCE_REMOVE;
         });
         const [stdout] = await child.communicate_utf8_async(null, cancellable);
         if (!child.get_successful()) return null;
-        if (parseVersion) return parseVersion(stdout ?? '');
-        return stdout?.match(/\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?/)?.[0] ?? null;
+        const match = stdout?.match(versionPattern ?? /\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?/);
+        return match?.[1] ?? match?.[0] ?? null;
     } catch {
         // Missing executable, unusable output or timeout: shown as "not installed".
         return null;
@@ -634,7 +751,7 @@ async function runCliUpdate(argv) {
         if (child.get_if_signaled()) return `Stopped (signal ${child.get_term_sig()})`;
         const code = child.get_exit_status();
         if (code === 124 || code === 137) return 'Timed out';
-        if (code === 127) return `${argv[0]} not found`;
+        if (code === 127) return argv[0] === 'sh' ? 'Command not found' : `${argv[0]} not found`;
         return `Failed (exit ${code})`;
     } catch (e) {
         if (cancellable.is_cancelled()) return 'Timed out';
@@ -662,14 +779,16 @@ function fmtCliStatus(tool) {
 
 const QuotaIndicator = GObject.registerClass(
 class QuotaIndicator extends PanelMenu.Button {
-    _init(extPath, onUpdateClis) {
+    _init(extPath, onUpdateClis, onEditTools) {
         super._init(0.0, 'Coding Agent Quota', false);
 
         this._extPath = extPath;
         this._destroyed = false;
-        this._refreshing = false;
+        this._refreshTask = null;
+        this._switchCancellable = null;
+        this._switchItems = [];
         this._gicons = new Map();
-        // Without a timeout a single hung connection would wedge `_refreshing`
+        // Without a timeout a single hung connection would wedge `_refreshTask`
         // forever and permanently freeze the panel.
         this._session = new Soup.Session({ timeout: HTTP_TIMEOUT_SEC });
 
@@ -687,7 +806,7 @@ class QuotaIndicator extends PanelMenu.Button {
         });
         this._panelBox.add_child(this._placeholder);
 
-        this._buildMenu(onUpdateClis);
+        this._buildMenu(onUpdateClis, onEditTools);
 
         // Fire-and-forget async setup; UI populates as it completes.
         this._setupAsync().catch(e => {
@@ -791,7 +910,7 @@ class QuotaIndicator extends PanelMenu.Button {
         svc.pct.add_style_class_name(severityClass(value, 'tokens-panel-pct'));
     }
 
-    _buildMenu(onUpdateClis) {
+    _buildMenu(onUpdateClis, onEditTools) {
         this._claudeSection = new PopupMenu.PopupMenuSection();
         this.menu.addMenuItem(this._claudeSection);
 
@@ -810,20 +929,22 @@ class QuotaIndicator extends PanelMenu.Button {
         });
         this.menu.addMenuItem(refreshItem);
         this._updateItem = this.menu.addAction('Update CLIs', onUpdateClis);
+        // Above the list, whose length is up to the user and can overflow the screen.
+        this.menu.addAction('Edit tool list…', onEditTools);
         this._updateSection = new PopupMenu.PopupMenuSection();
         this.menu.addMenuItem(this._updateSection);
     }
 
-    renderCliUpdates(updates) {
-        const running = updates.some(update => update.status === null);
-        this._updateItem.setSensitive(!running);
+    renderCliUpdates(updates, running, configError) {
+        this._updateItem.setSensitive(!running && updates.length > 0);
         this._updateItem.label.text = running ? 'Updating CLIs…' : 'Update CLIs';
         this._updateSection.removeAll();
         const wrap = makeVerticalBox('tokens-cli-list');
         for (const tool of updates) {
             const row = new St.BoxLayout({ style_class: 'tokens-cli-row' });
             row.add_child(new St.Label({ text: tool.name, style_class: 'tokens-cli-name' }));
-            const version = tool.version === undefined ? '…'
+            const version = !tool.versionArgv ? '—'
+                : tool.version === undefined ? '…'
                 : tool.version ?? 'not installed';
             row.add_child(new St.Label({
                 text: version,
@@ -832,7 +953,7 @@ class QuotaIndicator extends PanelMenu.Button {
             }));
             const status = fmtCliStatus(tool);
             if (status) {
-                const failed = tool.status && tool.status !== 'Complete';
+                const failed = tool.status && tool.status !== 'Complete' && tool.status !== WAITING;
                 row.add_child(new St.Label({
                     text: status,
                     style_class: failed ? 'tokens-cli-status tokens-warn' : 'tokens-cli-status',
@@ -840,39 +961,72 @@ class QuotaIndicator extends PanelMenu.Button {
             }
             wrap.add_child(row);
         }
+        if (configError) {
+            const label = new St.Label({
+                text: `config.json not applied: ${configError}`,
+                style_class: 'tokens-warn tokens-cli-error',
+            });
+            label.clutter_text.line_wrap = true;
+            wrap.add_child(label);
+        }
         addCustomItem(this._updateSection, wrap);
     }
 
-    async _refresh(force) {
-        if (this._destroyed || this._refreshing) return;
-        this._refreshing = true;
-        try {
-            // Self-heal: preloadGicons failed during setup. Retry once per refresh
-            // until icons load, since the panel boxes already exist without them.
-            if (this._gicons.size === 0) {
-                try { await this._preloadGicons(); } catch {}
-                if (this._destroyed) return;
-            }
+    // Concurrent callers share the refresh already in flight.
+    _refresh(force) {
+        if (this._destroyed) return Promise.resolve();
+        this._refreshTask ??= this._doRefresh(force).finally(() => {
+            this._refreshTask = null;
+        });
+        return this._refreshTask;
+    }
 
-            const [claudeRes, codexRes] = await Promise.allSettled([
-                this._getClaudeData(force),
-                getCodexUsage(this._session, force),
-            ]);
+    async _doRefresh(force) {
+        // Self-heal: preloadGicons failed during setup. Retry once per refresh
+        // until icons load, since the panel boxes already exist without them.
+        if (this._gicons.size === 0) {
+            try { await this._preloadGicons(); } catch {}
             if (this._destroyed) return;
-
-            const claudeData = claudeRes.status === 'fulfilled' ? claudeRes.value : null;
-            const claudeErr = claudeRes.status === 'rejected'
-                ? (claudeRes.reason?.message ?? String(claudeRes.reason)) : null;
-            const codexData = codexRes.status === 'fulfilled' ? codexRes.value : null;
-            const codexErr = codexRes.status === 'rejected'
-                ? (codexRes.reason?.message ?? String(codexRes.reason)) : null;
-
-            this._renderPanel(claudeData, codexData?.usage, claudeErr, codexErr);
-            this._renderClaude(claudeData, claudeErr);
-            this._renderCodex(codexData, codexErr);
-        } finally {
-            this._refreshing = false;
         }
+
+        const [claudeRes, codexRes] = await Promise.allSettled([
+            this._getClaudeData(force),
+            getCodexUsage(this._session, force),
+        ]);
+        if (this._destroyed) return;
+
+        const claudeData = claudeRes.status === 'fulfilled' ? claudeRes.value : null;
+        const claudeErr = claudeRes.status === 'rejected'
+            ? (claudeRes.reason?.message ?? String(claudeRes.reason)) : null;
+        const codexData = codexRes.status === 'fulfilled' ? codexRes.value : null;
+        const codexErr = codexRes.status === 'rejected'
+            ? (codexRes.reason?.message ?? String(codexRes.reason)) : null;
+
+        this._renderPanel(claudeData, codexData?.usage, claudeErr, codexErr);
+        this._renderClaude(claudeData, claudeErr);
+        this._renderCodex(codexData, codexErr);
+    }
+
+    async _switchAccount(account) {
+        if (this._switchCancellable || _switchProcess) return;
+        const cancellable = this._switchCancellable = new Gio.Cancellable();
+        for (const item of this._switchItems) item.setSensitive(false);
+        try {
+            const message = await switchCswapAccount(account, cancellable);
+            if (this._destroyed) return;
+            Main.notify('Claude account switched', message);
+        } catch (e) {
+            if (this._destroyed) return;
+            Main.notifyError('Claude account switch failed', e.message ?? String(e));
+        } finally {
+            this._switchCancellable = null;
+        }
+        // A refresh already in flight may have read the list before the switch.
+        await this._refreshTask?.catch(() => {});
+        // The single-account cache and backoff belong to the previous account.
+        await writeText(CLAUDE_CACHE_PATH, '{}');
+        _claudeBackoffUntil = 0;
+        await this._refresh(false);
     }
 
     async _getClaudeData(force) {
@@ -915,8 +1069,9 @@ class QuotaIndicator extends PanelMenu.Button {
     }
 
     _renderClaude(data, err) {
-        const expanded = this._cswapItems?.find(item => item.menu.isOpen)?.accountNumber;
+        const expanded = this._cswapItems?.find(item => item.menu.isOpen)?.account;
         this._cswapItems = [];
+        this._switchItems = [];
         this._claudeSection.removeAll();
 
         const wrap = makeVerticalBox('tokens-popup-section');
@@ -932,11 +1087,20 @@ class QuotaIndicator extends PanelMenu.Button {
                     account.disabled && 'Disabled', account.percent != null && pct(account.percent)]
                     .filter(Boolean).join(' · ');
                 const item = new PopupMenu.PopupSubMenuMenuItem(label);
-                item.accountNumber = account.number;
+                item.account = account;
                 this._cswapItems.push(item);
                 this._claudeSection.addMenuItem(item);
                 addCustomItem(item.menu, makeCswapAccountDetails(account));
-                if (account.number === expanded) item.menu.open();
+                if (!account.active) {
+                    const switchItem = item.menu.addAction('Switch to this account', () => {
+                        this._switchAccount(account).catch(e => {
+                            console.error(`coding-agent-quota: refresh failed: ${e}`);
+                        });
+                    });
+                    switchItem.setSensitive(!this._switchCancellable && !_switchProcess);
+                    this._switchItems.push(switchItem);
+                }
+                if (expanded && sameCswapAccount(account, expanded)) item.menu.open();
             }
             return;
         }
@@ -1109,6 +1273,7 @@ class QuotaIndicator extends PanelMenu.Button {
     destroy() {
         this._destroyed = true;
         this._cswapCancellable?.cancel();
+        this._switchCancellable?.cancel();
         if (this._timer) {
             GLib.source_remove(this._timer);
             this._timer = null;
@@ -1123,51 +1288,116 @@ class QuotaIndicator extends PanelMenu.Button {
 
 export default class QuotaExtension extends Extension {
     enable() {
-        this._indicator = new QuotaIndicator(this.path, () => this._updateClis());
+        this._indicator = new QuotaIndicator(this.path,
+            () => this._updateClis().catch(e => {
+                console.error(`coding-agent-quota: update failed: ${e}`);
+            }),
+            () => this._editTools().catch(e => {
+                Main.notifyError('Could not open the tool list', `${CONFIG_PATH}: ${e.message}`);
+            }));
         // Tool state outlives the indicator: a screen lock can destroy it while
         // a package install is running.
-        this._cliTools ??= CLI_TOOLS.map(tool => ({ ...tool, version: undefined }));
+        this._cliTools ??= [];
         this._renderCliTools();
         this._indicator.menu.connect('open-state-changed', (_menu, open) => {
-            if (open) this._checkCliVersions();
+            if (open) this._syncTools();
         });
         Main.panel.addToStatusArea(this.uuid, this._indicator);
-        this._checkCliVersions();
+        this._syncTools();
     }
 
     _renderCliTools() {
-        this._indicator?.renderCliUpdates(this._cliTools);
+        this._indicator?.renderCliUpdates(this._cliTools, !!this._updating, this._configError);
+    }
+
+    // The list is only visible in the menu, so rereading the config when the menu
+    // opens is enough to pick up edits; no file monitor is needed.
+    // Edits are held back during an update so that it runs what was on screen when
+    // it started.
+    async _syncTools() {
+        let error = null;
+        try {
+            const text = await readConfigText() ?? DEFAULT_CONFIG_TEXT;
+            if (this._updating) return;
+            if (text !== this._configText) {
+                this._cliTools = parseToolConfig(text);
+                this._versionsCheckedAt = null;
+                this._configText = text;
+            }
+        } catch (e) {
+            // Keep the last valid list and say why the edit was not applied.
+            error = e.message ?? String(e);
+            if (this._configText === undefined) {
+                this._cliTools = parseToolConfig(DEFAULT_CONFIG_TEXT);
+                this._configText = DEFAULT_CONFIG_TEXT;
+            }
+        }
+        this._configError = error;
+        if (!this._indicator) return;
+        this._renderCliTools();
+        this._checkCliVersions();
+    }
+
+    async _editTools() {
+        const file = Gio.File.new_for_path(CONFIG_PATH);
+        if (await readConfigText() === null) {
+            try {
+                await file.get_parent().make_directory_async(GLib.PRIORITY_DEFAULT, null);
+            } catch (e) {
+                if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.EXISTS)) throw e;
+            }
+            await file.replace_contents_async(new TextEncoder().encode(DEFAULT_CONFIG_TEXT),
+                null, false, Gio.FileCreateFlags.PRIVATE, null);
+        }
+        await new Promise((resolve, reject) => {
+            Gio.AppInfo.launch_default_for_uri_async(file.get_uri(),
+                global.create_app_launch_context(0, -1), null, (_, res) => {
+                    try {
+                        resolve(Gio.AppInfo.launch_default_for_uri_finish(res));
+                    } catch (e) {
+                        reject(e);
+                    }
+                });
+        });
     }
 
     _checkCliVersions() {
         // Claude Code auto-updates itself, so recheck occasionally on menu open.
         const now = Date.now();
-        if (this._cliTools.some(tool => tool.status === null) ||
-            now - (this._versionsCheckedAt ?? 0) < VERSION_RECHECK_MS) return;
+        if (this._updating || now - (this._versionsCheckedAt ?? 0) < VERSION_RECHECK_MS) return;
         this._versionsCheckedAt = now;
         for (const tool of this._cliTools) {
             readCliVersion(tool).then(version => {
-                if (tool.status === null) return;
+                // Superseded by an update or a newer check.
+                if (this._versionsCheckedAt !== now) return;
                 tool.version = version;
                 this._renderCliTools();
             });
         }
     }
 
-    _updateClis() {
-        if (this._cliTools.some(tool => tool.status === null)) return;
+    // Tools update one at a time: parallel `npm install -g` runs modify the same
+    // global tree, and a shell command does not reveal which programs it runs.
+    async _updateClis() {
+        if (this._updating) return;
+        this._updating = true;
+        this._versionsCheckedAt = null;
         for (const tool of this._cliTools) {
             tool.previous = tool.version;
-            tool.status = null;
+            tool.status = WAITING;
         }
-        this._renderCliTools();
         for (const tool of this._cliTools) {
-            runCliUpdate(tool.argv).then(async status => {
-                tool.version = await readCliVersion(tool);
-                tool.status = status;
-                this._renderCliTools();
-            });
+            tool.status = null;
+            this._renderCliTools();
+            const status = await runCliUpdate(tool.updateArgv);
+            tool.version = await readCliVersion(tool);
+            tool.status = status;
         }
+        this._updating = false;
+        this._versionsCheckedAt = Date.now();
+        this._renderCliTools();
+        // Apply config edits made during the update.
+        await this._syncTools();
     }
 
     disable() {
