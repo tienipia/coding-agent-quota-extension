@@ -35,6 +35,11 @@ GNOME Shell extension that shows your **Claude Code** and **Codex** (OpenAI) tok
   ██░░░░░░░░░░░░░░░░░░
   resets 07-29 11:35 · in 4d 2h
   …
+/tmp                              57.6%
+  ███████████░░░░░░░░░
+  13.9 GiB of 24.2 GiB
+  Clean up older than 18h (4.5 GiB)
+  Largest folders ▸
   Refresh now
   Update CLIs
   Edit tool list…
@@ -47,6 +52,19 @@ GNOME Shell extension that shows your **Claude Code** and **Codex** (OpenAI) tok
 확장은 1분마다, 또는 `Refresh now`를 누르면 cswap 목록을 다시 읽습니다. 계정별 사용량의 갱신 주기는 cswap이 관리합니다. cswap이 없거나 목록이 비어 있거나 조회에 실패하면 기존 Claude 단일 계정 API와 캐시를 사용합니다.
 
 Claude 헤더에는 `~/.claude/settings.json`의 `model` 값으로 선택된 모델(예: `Opus`, `Opus 5.5`, 미설정 시 `Default`)이 표시됩니다.
+
+#### /tmp 사용량과 정리
+
+코딩 에이전트는 `/tmp`를 작업 공간으로 많이 씁니다. `/tmp`가 tmpfs인 배포판에서는 사용자별 용량 제한에 걸려 `Disk quota exceeded` 오류가 날 수 있습니다. 메뉴를 열면 사용자 quota와 파일시스템 크기 중 먼저 차는 쪽을 기준으로 사용량을 표시합니다. quota를 읽으려면 `quota` 명령이 필요합니다.
+
+- `Clean up older than 18h`: 18시간 동안 바뀌지 않은 항목을 모두 지웁니다.
+- `Largest folders`: 가장 큰 항목 8개를 보여 주고, 하나씩 지울 수 있습니다. 이때는 18시간 기준을 적용하지 않습니다.
+
+둘 다 한 번 더 눌러야 실행되며, **지운 파일은 되돌릴 수 없습니다.** 커밋하지 않은 작업이 `/tmp`에 있다면 먼저 옮기세요.
+
+실행 중인 프로그램이 쓰는 항목, 다른 사용자의 파일이 든 항목, 시스템 항목은 지우지 않으며 삭제 직전에 다시 확인합니다. Claude Code의 작업 폴더는 세션별로 판단합니다. pnpm처럼 하드링크로 공유되는 파일은 실제로 비워질 때만 용량에 넣습니다.
+
+#### 도구 버전과 업데이트
 
 메뉴 하단에는 관리 대상 도구의 설치 버전이 표시됩니다. 버전은 확장이 켜질 때와 메뉴를 열 때(최대 10분에 한 번) 다시 확인합니다. `Update CLIs`를 누르면 홈 디렉터리에서 각 도구의 업데이트 명령이 실행됩니다. 기본 목록은 다음과 같습니다.
 
@@ -116,7 +134,7 @@ ln -s "$PWD" \
 ```bash
 git clone https://github.com/tienipia/coding-agent-quota-extension.git
 cd coding-agent-quota-extension
-gnome-extensions pack . --force --out-dir=/tmp --extra-source=icons
+gnome-extensions pack . --force --out-dir=/tmp --extra-source=icons --extra-source=tmp-cleaner.js
 gnome-extensions install --force /tmp/coding-agent-quota@tienipia.github.io.shell-extension.zip
 ```
 
@@ -167,6 +185,19 @@ To change accounts, expand one and select `Switch to this account`. This runs `c
 The extension rereads the list every minute and on `Refresh now`. cswap manages the freshness of its usage readings. If cswap is missing, has no accounts, or fails to return a usable list, the extension uses the existing single-account Claude API and cache.
 
 The Claude header shows the model selected in `~/.claude/settings.json` (`model`, e.g. `Opus`, `Opus 5.5`; `Default` when unset).
+
+#### /tmp usage and cleanup
+
+Coding agents use `/tmp` heavily as a workspace. Where it is a tmpfs, you can hit your per-user limit and get `Disk quota exceeded`. Opening the menu shows the usage against whichever fills up first: your user quota or the filesystem. Reading the quota needs the `quota` program.
+
+- `Clean up older than 18h` deletes every item that has not changed for 18 hours.
+- `Largest folders` lists the 8 biggest items and deletes them one at a time, regardless of age.
+
+Both need a second click, and **deleted files cannot be restored**. Move uncommitted work out of `/tmp` first.
+
+Items in use by a running program, items containing another user's files and system entries are never deleted; this is checked again right before deleting. Claude Code's working directories are judged per session. Files shared through hard links, as pnpm does, only count where deleting them really frees space.
+
+#### Tool versions and updates
 
 The bottom of the menu lists the installed versions of the managed tools, rechecked when the extension starts and on menu open (at most every 10 minutes). Select `Update CLIs` to run each tool's update command from your home directory. The default list is:
 
@@ -236,7 +267,7 @@ ln -s "$PWD" \
 ```bash
 git clone https://github.com/tienipia/coding-agent-quota-extension.git
 cd coding-agent-quota-extension
-gnome-extensions pack . --force --out-dir=/tmp --extra-source=icons
+gnome-extensions pack . --force --out-dir=/tmp --extra-source=icons --extra-source=tmp-cleaner.js
 gnome-extensions install --force /tmp/coding-agent-quota@tienipia.github.io.shell-extension.zip
 ```
 

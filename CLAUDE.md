@@ -8,12 +8,14 @@ GNOME Shell extension that displays Claude Code and Codex (OpenAI) token rate-li
 extension.js          # single-file module: data + UI + lifecycle
 metadata.json         # uuid=coding-agent-quota@tienipia.github.io, shell-version 45-51
 stylesheet.css        # panel + popup theming, progress-bar colors
+tmp-cleaner.js        # separate gjs program run by extension.js: /tmp scan + delete
 icons/
   claude-symbolic.svg # Anthropic asterisk, color baked (coral)
   codex-symbolic.svg  # OpenAI blossom, uses currentColor (recolored at runtime)
 tools/
   usage-probe.js      # gjs -m tools/usage-probe.js — live-probes both usage APIs
                       # with the extension's exact headers; run after CLI updates
+  tmp-cleaner-test.js # gjs -m tools/tmp-cleaner-test.js — run after touching tmp-cleaner.js
 ```
 
 ## Data sources
@@ -87,15 +89,26 @@ Response shape (only the fields used; verified against Codex 0.145.0/0.146.0-alp
 
 Cached at `~/.cache/coding-agent-quota/codex_usage.json`; `CODEX_TTL_MS` (15 min), 429 → `Retry-After` backoff via `_codexBackoffUntil`, network-failure → cache fallback with `refresh failed: ...` — all mirroring the Claude flow (`getCodexUsage` is a deliberate structural mirror of `getClaudeUsage`; keep them in sync when touching either).
 
+### /tmp — `tmp-cleaner.js`
+
+Runs as its own process (`gjs -m tmp-cleaner.js scan 18` / `delete` with JSON on stdin), because walking 340k files would freeze the shell. Sync I/O is fine there. Design and measurements: `docs/superpowers/specs/2026-12-25-tmp-cleanup-design.md`.
+
+- The limit people hit is the tmpfs **user quota** (systemd mounts `/tmp` with `usrquota`), not the filesystem size, so `df` looks fine while writes fail with EDQUOT. Read through `quota -f /tmp`, whose exit status is non-zero when over the limit.
+- An item is a top-level `/tmp` entry, or one session inside `claude-<uid>` (`s/<id>`, `-<project>/<session>`).
+- Age is the newest **ctime** in the item (unpacked archives keep old mtimes), but **mtime** for files with several hard links, since (un)linking a pnpm copy elsewhere changes ctime. atime is useless: agents grep all of `/tmp`.
+- In use = named by any readable process's cwd/root/exe/fd/cmdline (also relative to its cwd)/environ/maps, a unix socket, or a mount (container bind mounts show up in `/proc/*/mountinfo`). Live Claude sessions do not hold `s/<id>` open, so those created since the oldest running `claude` started are kept.
+- Zero-byte items are kept: `clr-debug-pipe-*` and `qipc_*` belong to running programs that do not hold them open.
+- `delete` rescans, moves the items to `/tmp/.tmp-cleaner-XXXXXX/` (`setAside`), checks them again there and moves back any that are in use, changed or replaced (`deleteAside`). Checking in place always leaves a window while earlier items are being deleted. Never run it under `timeout`: a killed run leaves items in that directory (under `<n>/<original path>`). Write no data to `/tmp` before deleting: with the quota used up, that fails. Items are matched by path **and inode** from the scan on screen. It refuses a request without a numeric `unchangedSince`. Items with unsearchable directories are kept. Only `GLib.Error` may be swallowed while looking for what is in use: a missing API must abort, not mean "nothing in use".
+
 ## Build / install
 
 ```bash
-gnome-extensions pack . --force --out-dir=/tmp --extra-source=icons
+gnome-extensions pack . --force --out-dir=/tmp --extra-source=icons --extra-source=tmp-cleaner.js
 gnome-extensions install --force /tmp/coding-agent-quota@tienipia.github.io.shell-extension.zip
 gnome-extensions enable coding-agent-quota@tienipia.github.io   # only needed first time
 ```
 
-`--extra-source=icons` is required — default `pack` only bundles `extension.js`, `metadata.json`, `stylesheet.css`, plus `schemas/` and `locale/`.
+Both `--extra-source` options are required — default `pack` only bundles `extension.js`, `metadata.json`, `stylesheet.css`, plus `schemas/` and `locale/`.
 
 **DANGER — symlinked install dir:** if `~/.local/share/gnome-shell/extensions/<uuid>/` is currently a symlink to this repo, running `gnome-extensions install --force` will **delete the symlink target's contents** (the repo source files, including `.git/`). Before running install with a symlink in place, either:
 - `rm` the symlink first (`rm ~/.local/share/gnome-shell/extensions/<uuid>`) so install operates on a fresh path, or
@@ -152,6 +165,8 @@ Popup:
 - One row per window: label + pct + horizontal progress bar (fixed `BAR_WIDTH = 180`) + reset timestamp & countdown. Claude rows come from `limits[]` (fallback: legacy window keys via `KNOWN_WINDOWS`); Codex rows are `primary_window`/`secondary_window` labeled by window length, then one row per `additional_rate_limits[]` entry labeled by `limit_name`.
 - Warning lines (orange, cache-fallback states): `refresh failed: ...`, ``token expired — run `claude`/`codex` to refresh`` (via refresh-failed line), `rate limit reached (...)`, `spend limit reached` (Codex).
 - Severity classes applied to both pct text and bar fill.
+- `/tmp` section: usage row, `Clean up older than 18h` (`TMP_IDLE_HOURS`), `Largest folders` submenu. Scanned on menu open only. Deleting takes two clicks (`_askFirst`): it replaces `item.activate` so the menu stays open, ignores double clicks (`CONFIRM_DELAY_MS`) and key repeat, and closing the menu or the submenu cancels the question. State lives on the `Extension` object, like the CLI tools.
+- The whole menu is one section inside an `St.ScrollView`, limited by the max-height that `PanelMenu` sets. Create submenus with `makeSubMenuItem`, which turns off their own scrollbar; otherwise they shrink to nothing on small screens.
 - `Refresh now` action item at bottom.
 - Claude header meta leads with the Claude Code model from `~/.claude/settings.json` → `model` (`fmtClaudeModel`; `Default` when unset), in both cswap and single-account modes.
 - Each non-active cswap account submenu ends with `Switch to this account` → `cswap switch <n> --json` (`switchCswapAccount`, which first rereads the list and resolves the slot by email + organization, since slots can be renumbered), result via `Main.notify`/`notifyError`. JSON mode never prompts; errors arrive as `{"error": {"message"}}` with exit 1. cswap processes, `list` included, are never killed (timeout and `destroy()` only stop waiting), since they rewrite live credentials; module-level `_switchProcess` blocks another switch until the process exits. A switch also clears the single-account cache, which belongs to the previous account.

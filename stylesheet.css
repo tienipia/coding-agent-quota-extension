@@ -144,3 +144,22 @@
     max-width: 340px;
     padding-top: 4px;
 }
+
+/* /tmp folders */
+
+.tokens-tmp-name {
+    font-size: 10pt;
+    max-width: 210px;
+}
+
+.tokens-tmp-detail {
+    font-size: 9pt;
+    color: rgba(255, 255, 255, 0.55);
+    font-feature-settings: "tnum";
+}
+
+.tokens-tmp-delete {
+    font-size: 9pt;
+    font-weight: 600;
+    color: #ffb74d;
+}

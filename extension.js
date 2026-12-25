@@ -3,6 +3,7 @@ import St from 'gi://St';
 import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
+import Pango from 'gi://Pango';
 import Soup from 'gi://Soup?version=3.0';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
@@ -26,6 +27,9 @@ const VERSION_TIMEOUT_SEC = 20;
 const UPDATE_TIMEOUT_SEC = 10 * 60;
 const VERSION_RECHECK_MS = 10 * 60 * 1000;
 const WAITING = 'Waiting…';
+const TMP_IDLE_HOURS = 18;
+const TMP_TIMEOUT_SEC = 60;
+const CONFIRM_DELAY_MS = 500;
 
 const HOME = GLib.get_home_dir();
 // Tool list used until CONFIG_PATH exists, and the initial contents of that file.
@@ -604,6 +608,25 @@ function addCustomItem(section, child) {
     section.addMenuItem(item);
 }
 
+// Moving through a menu with the keyboard does not scroll it.
+function scrollTo(scrollView, actor) {
+    const adjustment = scrollView.vadjustment ?? scrollView.vscroll.adjustment;
+    const top = actor.get_transformed_position()[1] - scrollView.get_transformed_position()[1];
+    const overflow = top + actor.height - scrollView.height;
+    if (top < 0) adjustment.value += top;
+    else if (overflow > 0) adjustment.value += Math.min(overflow, top);
+}
+
+// The menu as a whole scrolls. A submenu with a scrollbar of its own would be squeezed
+// to almost nothing inside it.
+function makeSubMenuItem(text) {
+    const item = new PopupMenu.PopupSubMenuMenuItem(text);
+    item.menu._needsScrollbar = () => false;
+    // Leave the mouse wheel to the menu.
+    item.menu.actor.enable_mouse_scrolling = false;
+    return item;
+}
+
 function makeCswapAccountDetails(account) {
     const wrap = makeVerticalBox('tokens-popup-section');
     const now = Date.now();
@@ -775,11 +798,35 @@ function fmtCliStatus(tool) {
     return 'Up to date';
 }
 
+// ---------- /tmp ----------
+
+// Runs tmp-cleaner.js, which explains why it is a separate program. A scan is stopped
+// when it hangs. A deletion is not, because it can be holding files to put back.
+async function runTmpCleaner(extPath, args, input = null) {
+    const command = ['gjs', '-m', GLib.build_filenamev([extPath, 'tmp-cleaner.js']), ...args];
+    const child = input === null
+        ? makeCliLauncher(Gio.SubprocessFlags.STDOUT_PIPE)
+            .spawnv(['timeout', '-k', '10', String(TMP_TIMEOUT_SEC), ...command])
+        : makeCliLauncher(Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDIN_PIPE).spawnv(command);
+    const [stdout] = await child.communicate_utf8_async(input, null);
+    if (child.get_successful()) return JSON.parse(stdout);
+    const code = child.get_if_exited() ? child.get_exit_status() : null;
+    throw new Error(code === 127 ? 'gjs not found' : code === 124 ? 'timed out' : 'details are in the system log');
+}
+
+function fmtBytes(bytes) {
+    return GLib.format_size_full(bytes, GLib.FormatSizeFlags.IEC_UNITS);
+}
+
+function fmtItems(count) {
+    return count === 1 ? '1 item' : `${count} items`;
+}
+
 // ---------- indicator ----------
 
 const QuotaIndicator = GObject.registerClass(
 class QuotaIndicator extends PanelMenu.Button {
-    _init(extPath, onUpdateClis, onEditTools) {
+    _init(extPath, onUpdateClis, onEditTools, onDeleteTmp) {
         super._init(0.0, 'Coding Agent Quota', false);
 
         this._extPath = extPath;
@@ -787,6 +834,8 @@ class QuotaIndicator extends PanelMenu.Button {
         this._refreshTask = null;
         this._switchCancellable = null;
         this._switchItems = [];
+        this._onDeleteTmp = onDeleteTmp;
+        this._cancelQuestion = null;
         this._gicons = new Map();
         // Without a timeout a single hung connection would wedge `_refreshTask`
         // forever and permanently freeze the panel.
@@ -911,15 +960,45 @@ class QuotaIndicator extends PanelMenu.Button {
     }
 
     _buildMenu(onUpdateClis, onEditTools) {
-        this._claudeSection = new PopupMenu.PopupMenuSection();
-        this.menu.addMenuItem(this._claudeSection);
+        // PanelMenu limits the menu to the height of the screen, so the content scrolls.
+        const content = new PopupMenu.PopupMenuSection();
+        content.actor = new St.ScrollView({
+            hscrollbar_policy: St.PolicyType.NEVER,
+            vscrollbar_policy: St.PolicyType.AUTOMATIC,
+            overlay_scrollbars: true,
+        });
+        // Setting `child` has no effect in Shell 45, and later versions lack add_actor().
+        if (content.actor.add_actor) content.actor.add_actor(content.box);
+        else content.actor.child = content.box;
+        content.actor._delegate = content;
+        this.menu.addMenuItem(content);
+        content.connect('active-changed', (_content, item) => {
+            if (item) scrollTo(content.actor, item.actor);
+        });
 
-        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this._claudeSection = new PopupMenu.PopupMenuSection();
+        content.addMenuItem(this._claudeSection);
+
+        content.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
         this._codexSection = new PopupMenu.PopupMenuSection();
-        this.menu.addMenuItem(this._codexSection);
+        content.addMenuItem(this._codexSection);
 
-        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        content.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        this._tmpSection = new PopupMenu.PopupMenuSection();
+        content.addMenuItem(this._tmpSection);
+        this._tmpCleanItem = new PopupMenu.PopupMenuItem('');
+        content.addMenuItem(this._tmpCleanItem);
+        this._tmpFolders = makeSubMenuItem('Largest folders');
+        content.addMenuItem(this._tmpFolders);
+        for (const menu of [this.menu, this._tmpFolders.menu]) {
+            menu.connect('open-state-changed', (_menu, open) => {
+                if (!open) this._cancelQuestion?.();
+            });
+        }
+
+        content.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
         const refreshItem = new PopupMenu.PopupMenuItem('Refresh now');
         refreshItem.connect('activate', () => {
@@ -927,12 +1006,12 @@ class QuotaIndicator extends PanelMenu.Button {
                 console.error(`coding-agent-quota: refresh failed: ${e}`);
             });
         });
-        this.menu.addMenuItem(refreshItem);
-        this._updateItem = this.menu.addAction('Update CLIs', onUpdateClis);
+        content.addMenuItem(refreshItem);
+        this._updateItem = content.addAction('Update CLIs', onUpdateClis);
         // Above the list, whose length is up to the user and can overflow the screen.
-        this.menu.addAction('Edit tool list…', onEditTools);
+        content.addAction('Edit tool list…', onEditTools);
         this._updateSection = new PopupMenu.PopupMenuSection();
-        this.menu.addMenuItem(this._updateSection);
+        content.addMenuItem(this._updateSection);
     }
 
     renderCliUpdates(updates, running, configError) {
@@ -970,6 +1049,106 @@ class QuotaIndicator extends PanelMenu.Button {
             wrap.add_child(label);
         }
         addCustomItem(this._updateSection, wrap);
+    }
+
+    // The first click asks, the second one runs. `activate` is replaced because the
+    // menu closes on the signal that the original emits.
+    _askFirst(item, label, question, run, onAsked = () => {}) {
+        const text = label.text;
+        let askedAt = null;
+        const cancel = () => {
+            askedAt = null;
+            label.text = text;
+            onAsked(false);
+            this._cancelQuestion = null;
+        };
+        item.activate = event => {
+            // Holding down a key is still one press.
+            if (event?.get_flags() & Clutter.EventFlags.FLAG_REPEATED) return;
+            if (askedAt === null) {
+                this._cancelQuestion?.();
+                this._cancelQuestion = cancel;
+                askedAt = Date.now();
+                label.text = question;
+                onAsked(true);
+            } else if (Date.now() - askedAt >= CONFIRM_DELAY_MS) {
+                // Sooner, it is the second half of a double click.
+                cancel();
+                // Deferred: running redraws the list and destroys this very item.
+                Promise.resolve().then(run);
+            }
+        };
+    }
+
+    renderTmp({ scan, busy, error }) {
+        this._cancelQuestion?.();
+
+        this._tmpSection.removeAll();
+        const wrap = makeVerticalBox('tokens-popup-section');
+        const { used, limit, quotaUnknown } = scan?.usage ?? {};
+        if (limit) {
+            const row = makeWindowRow('/tmp', 100 * used / limit, null, 0);
+            row.add_child(new St.Label({
+                text: `${fmtBytes(used)} of ${fmtBytes(limit)}`,
+                style_class: 'tokens-window-reset',
+            }));
+            wrap.add_child(row);
+        } else {
+            wrap.add_child(new St.Label({
+                text: `/tmp  ${scan ? fmtBytes(scan.total) : '…'}`,
+                style_class: 'tokens-window-label',
+            }));
+        }
+        const warnings = [error && `could not check /tmp: ${error}`,
+            quotaUnknown && 'could not read your /tmp quota with `quota`'];
+        for (const text of warnings.filter(Boolean))
+            wrap.add_child(new St.Label({ text, style_class: 'tokens-warn' }));
+        addCustomItem(this._tmpSection, wrap);
+
+        const stale = scan?.stale;
+        const count = stale?.items.length ?? 0;
+        const { label } = this._tmpCleanItem;
+        label.text = busy === 'delete' ? 'Deleting…'
+            : !scan ? `Clean up older than ${TMP_IDLE_HOURS}h`
+            : !count ? `Nothing older than ${TMP_IDLE_HOURS}h to clean up`
+            : `Clean up older than ${TMP_IDLE_HOURS}h (${fmtBytes(stale.bytes)})`;
+        this._tmpCleanItem.setSensitive(!busy && count > 0);
+        if (count) {
+            this._askFirst(this._tmpCleanItem, label,
+                `Delete ${fmtItems(count)}, ${fmtBytes(stale.bytes)}? Click again`,
+                () => this._onDeleteTmp(stale));
+        }
+
+        this._tmpFolders.setSensitive(!!scan?.largest.length);
+        this._tmpFolders.menu.removeAll();
+        for (const folder of scan?.largest ?? []) {
+            const item = new PopupMenu.PopupBaseMenuItem();
+            const name = new St.Label({ text: folder.path, style_class: 'tokens-tmp-name', x_expand: true });
+            name.clutter_text.ellipsize = Pango.EllipsizeMode.MIDDLE;
+            name.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
+            item.add_child(name);
+            const age = fmtAge(Math.max(0, Date.now() - folder.changed * 1000));
+            item.add_child(new St.Label({
+                text: `${fmtBytes(folder.bytes)} · ${age} ago`, style_class: 'tokens-tmp-detail',
+            }));
+            const action = new St.Label({
+                text: folder.keep ? 'In use' : 'Delete',
+                style_class: folder.keep ? 'tokens-tmp-detail' : 'tokens-tmp-delete',
+            });
+            item.add_child(action);
+            item.setSensitive(!busy && !folder.keep);
+            this._askFirst(item, action, 'Click again',
+                () => this._onDeleteTmp({
+                    unchangedSince: scan.scannedAt,
+                    items: [{ path: folder.path, inode: folder.inode }],
+                }),
+                // Shows the whole path of what is about to go.
+                asked => {
+                    name.clutter_text.ellipsize = asked ? Pango.EllipsizeMode.NONE : Pango.EllipsizeMode.MIDDLE;
+                    name.clutter_text.line_wrap = asked;
+                });
+            this._tmpFolders.menu.addMenuItem(item);
+        }
     }
 
     // Concurrent callers share the refresh already in flight.
@@ -1086,7 +1265,7 @@ class QuotaIndicator extends PanelMenu.Button {
                 const label = [`#${account.number} ${account.name}`, account.active && 'Active',
                     account.disabled && 'Disabled', account.percent != null && pct(account.percent)]
                     .filter(Boolean).join(' · ');
-                const item = new PopupMenu.PopupSubMenuMenuItem(label);
+                const item = makeSubMenuItem(label);
                 item.account = account;
                 this._cswapItems.push(item);
                 this._claudeSection.addMenuItem(item);
@@ -1294,13 +1473,21 @@ export default class QuotaExtension extends Extension {
             }),
             () => this._editTools().catch(e => {
                 Main.notifyError('Could not open the tool list', `${CONFIG_PATH}: ${e.message}`);
+            }),
+            request => this._deleteTmp(request).catch(e => {
+                console.error(`coding-agent-quota: /tmp cleanup failed: ${e}`);
             }));
         // Tool state outlives the indicator: a screen lock can destroy it while
         // a package install is running.
         this._cliTools ??= [];
         this._renderCliTools();
+        // Outlives the indicator for the same reason.
+        this._tmp ??= { scan: null, busy: null, error: null };
+        this._renderTmp();
         this._indicator.menu.connect('open-state-changed', (_menu, open) => {
-            if (open) this._syncTools();
+            if (!open) return;
+            this._syncTools();
+            this._checkTmp();
         });
         Main.panel.addToStatusArea(this.uuid, this._indicator);
         this._syncTools();
@@ -1398,6 +1585,59 @@ export default class QuotaExtension extends Extension {
         this._renderCliTools();
         // Apply config edits made during the update.
         await this._syncTools();
+    }
+
+    _renderTmp() {
+        this._indicator?.renderTmp(this._tmp);
+    }
+
+    async _checkTmp() {
+        if (this._tmp.busy) return;
+        this._tmp.busy = 'scan';
+        this._renderTmp();
+        await this._scanTmp();
+    }
+
+    async _scanTmp() {
+        const tmp = this._tmp;
+        try {
+            tmp.scan = await runTmpCleaner(this.path, ['scan', String(TMP_IDLE_HOURS)]);
+            tmp.error = null;
+        } catch (e) {
+            tmp.scan = null;
+            tmp.error = e.message;
+        }
+        tmp.busy = null;
+        this._renderTmp();
+    }
+
+    async _deleteTmp({ unchangedSince, items }) {
+        const tmp = this._tmp;
+        if (tmp.busy) return;
+        tmp.busy = 'delete';
+        this._renderTmp();
+        let result = null;
+        let error = null;
+        try {
+            result = await runTmpCleaner(this.path, ['delete'], JSON.stringify({ unchangedSince, items }));
+        } catch (e) {
+            error = e.message;
+        }
+        // Also after an error, which can leave part of the files deleted.
+        await this._scanTmp();
+        if (error) {
+            Main.notifyError('Could not clean up /tmp', error);
+            return;
+        }
+        const { used, limit } = tmp.scan?.usage ?? {};
+        const message = [
+            limit && `${fmtBytes(used)} of ${fmtBytes(limit)} in use.`,
+            result.kept && `Kept ${fmtItems(result.kept)} now in use or changed.`,
+            result.failed && `Could not finish ${fmtItems(result.failed)}.`,
+            result.left.length && `What is left is in ${result.left.join(', ')}.`,
+        ].filter(Boolean).join(' ');
+        if (result.deleted) Main.notify(`Deleted ${fmtItems(result.deleted)} from /tmp`, message);
+        else Main.notifyError('Nothing was deleted from /tmp', message);
     }
 
     disable() {
