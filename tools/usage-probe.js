@@ -1,6 +1,6 @@
-// Live probe of the two usage endpoints coding-agent-quota reads, sending the
-// same headers extension.js sends. Run it when a Claude Code / Codex update
-// may have changed the data contract:
+// Live probe of the endpoints coding-agent-quota reads, sending the same headers
+// extension.js sends. Run it when a Claude Code / Codex update may have changed
+// the data contract, or to check the CircleCI token in config.json:
 //
 //     gjs -m tools/usage-probe.js
 //
@@ -82,11 +82,44 @@ async function probeCodex(session) {
         `additional=${(j.additional_rate_limits ?? []).length}`;
 }
 
+async function probeCircle(session) {
+    const config = await readJson(`${GLib.get_user_config_dir()}/coding-agent-quota/config.json`);
+    const token = config?.circleci?.token?.trim?.();
+    if (!token) return 'SKIP (no circleci.token in config.json)';
+    const get = path => fetchJson(session, `https://circleci.com/api/v2${path}`, {
+        'Circle-Token': token,
+        'User-Agent': 'coding-agent-quota/0.2',
+    });
+    const results = [];
+    const pipelines = [];
+    const orgs = await get('/me/collaborations');
+    if (!orgs.length)
+        throw new Error('the account of this token has no organizations — wrong CircleCI account?');
+    for (const { slug } of orgs) {
+        try {
+            const { items } = await get(`/pipeline?org-slug=${encodeURIComponent(slug)}`);
+            results.push(`${slug}=${items.length}`);
+            pipelines.push(...items);
+        } catch (e) {
+            results.push(`${slug}=${e.message}`);
+        }
+    }
+    const found = `pipelines: ${results.join(' ')}`;
+    // Pushes that no workflow applies to leave pipelines without any.
+    for (const { id, project_slug: slug } of pipelines.slice(0, 20)) {
+        const [workflow] = (await get(`/pipeline/${id}/workflow`)).items;
+        if (!workflow) continue;
+        const { items } = await get(`/insights/${slug}/workflows/${encodeURIComponent(workflow.name)}?all-branches=true`);
+        return `PASS ${found}; ${slug} ${workflow.name}=${workflow.status}, ${items.length} earlier runs`;
+    }
+    throw new Error(`no workflows found; ${found}`);
+}
+
 const loop = new GLib.MainLoop(null, false);
 let failed = false;
 (async () => {
     const session = new Soup.Session({ timeout: 20 });
-    for (const [name, probe] of [['claude', probeClaude], ['codex', probeCodex]]) {
+    for (const [name, probe] of [['claude', probeClaude], ['codex', probeCodex], ['circleci', probeCircle]]) {
         try {
             console.log(`${name}: ${await probe(session)}`);
         } catch (e) {

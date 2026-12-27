@@ -12,9 +12,12 @@ tmp-cleaner.js        # separate gjs program run by extension.js: /tmp scan + de
 icons/
   claude-symbolic.svg # Anthropic asterisk, color baked (coral)
   codex-symbolic.svg  # OpenAI blossom, uses currentColor (recolored at runtime)
+  circleci-symbolic.svg # from simple-icons, uses currentColor
 tools/
-  usage-probe.js      # gjs -m tools/usage-probe.js — live-probes both usage APIs
-                      # with the extension's exact headers; run after CLI updates
+  usage-probe.js      # gjs -m tools/usage-probe.js — live-probes the usage APIs and
+                      # CircleCI with the extension's exact headers; run after CLI updates
+  circleci-test.js    # gjs -m tools/circleci-test.js — loads extension.js with stubbed
+                      # shell imports against a fake CircleCI; run after touching that part
   tmp-cleaner-test.js # gjs -m tools/tmp-cleaner-test.js — run after touching tmp-cleaner.js
 ```
 
@@ -89,6 +92,17 @@ Response shape (only the fields used; verified against Codex 0.145.0/0.146.0-alp
 
 Cached at `~/.cache/coding-agent-quota/codex_usage.json`; `CODEX_TTL_MS` (15 min), 429 → `Retry-After` backoff via `_codexBackoffUntil`, network-failure → cache fallback with `refresh failed: ...` — all mirroring the Claude flow (`getCodexUsage` is a deliberate structural mirror of `getClaudeUsage`; keep them in sync when touching either).
 
+### CircleCI — `https://circleci.com/api/v2`
+
+Official API; header `Circle-Token: <circleci.token from config.json>` (`getCircleBuilds` rereads the file on every refresh, so a new token needs no restart). No token → null → section and panel item hidden. Design: `docs/superpowers/specs/2026-12-27-circleci-builds-design.md`.
+
+- There is no "running now" endpoint. Each refresh (60 s, no TTL) reads `/pipeline?org-slug=…` (first page, projects the user follows) per organization from `/me/collaborations`, then `/pipeline/<id>/workflow` for pipelines younger than 24 h. Pipelines without open workflows are only rechecked every 5 min (`CIRCLE_RECHECK_MS`), because `Rerun` adds a workflow to the old pipeline.
+- Running = workflow status `running` or `failing` (a job failed, others still run). `on_hold` is not shown but keeps the pipeline open, so it appears right after approval.
+- Estimate = median `duration` (seconds) of the last 10 successful runs from `/insights/<slug>/workflows/<name>?all-branches=true`, same branch if it has ≥ 3. Cached for 1 h, like the organizations. Failure there only costs the estimate.
+- State is module-level (`_circle`) and in memory only; it is dropped when the token changes. Errors keep the last builds + `refresh failed: …`; 429 → `Retry-After` backoff; 401 or an empty `/me/collaborations` → `tokenProblem`, panel `!` (a valid token of a second CircleCI account, e.g. email signup instead of GitHub login, answers 200 with no organizations). 403/404 for an organization means that it does not use CircleCI.
+- `getCircleBuilds` returns the builds sorted by expected end; `fmtCirclePanel` relies on that.
+- Public projects answer without a token, which is handy for checking response shapes with curl. Measured limits 2026-12: 50 requests/s.
+
 ### /tmp — `tmp-cleaner.js`
 
 Runs as its own process (`gjs -m tmp-cleaner.js scan 18` / `delete` with JSON on stdin), because walking 340k files would freeze the shell. Sync I/O is fine there. Design and measurements: `docs/superpowers/specs/2026-12-25-tmp-cleanup-design.md`.
@@ -146,6 +160,8 @@ All file I/O goes through `Gio._promisify`-wrapped async methods (`load_contents
 
 - **Use `St.BoxLayout` for progress bars, not `St.Bin`.** A fixed-width fill child inside an `St.Bin` renders centered in the track even with `x_align: Clutter.ActorAlign.START` set on the bin — Clutter still reconciles the child's default `x_align: FILL` with `set_width()` by centering the constrained allocation. A horizontal `St.BoxLayout` packs the child from the start.
 
+- **The menu hides separators that come first in their section**, so a separator inside a `PopupMenuSection` never shows. Put it in `content` and hide the section's `actor` instead; the menu then hides the doubled separator by itself.
+
 - **Box orientation across GNOME versions.** `St.BoxLayout` gained the `orientation` property in Shell 48 and dropped `vertical` in 51. Use the default horizontal layout for rows and `makeVerticalBox` for columns. The helper sets `orientation` on the underlying `Clutter.BoxLayout`, which supports it throughout Shell 45–51.
 
 - **`Soup.Message.get_status()` throws on unknown HTTP codes.** GJS converts the return value to the `Soup.Status` enum, which only knows a fixed set of codes. A response like `429 Too Many Requests` fails with `"429 is not a valid value for enumeration Status"`. Use the raw `msg.status_code` property (uint) for comparisons and error messages instead.
@@ -156,8 +172,10 @@ All file I/O goes through `Gio._promisify`-wrapped async methods (`load_contents
 
 Panel widget (top bar):
 ```
-[claude-icon] 17%   [codex-icon] 17%
+[claude-icon] 17%   [codex-icon] 17%   [circleci-icon] 4m +2
 ```
+The CircleCI item only exists while builds are running (or as `!` when the token is rejected or belongs to an account without organizations): time left for the next build to finish and how many more are running; `soon` when overdue, `…` without an estimate, orange when one is failing.
+
 Claude pct is the worst of all `limits[]` percents (legacy: worst of 5h/weekly); Codex pct is the worst of `primary_window`/`secondary_window` (model-scoped `additional_rate_limits` excluded from the panel worst-of). Color: green <50%, orange 50-80%, red ≥80%, red `!` on auth/fetch error (both services). Services with missing credentials display `—` (not `!`) and the popup shows "Not configured".
 
 Popup:
@@ -165,12 +183,13 @@ Popup:
 - One row per window: label + pct + horizontal progress bar (fixed `BAR_WIDTH = 180`) + reset timestamp & countdown. Claude rows come from `limits[]` (fallback: legacy window keys via `KNOWN_WINDOWS`); Codex rows are `primary_window`/`secondary_window` labeled by window length, then one row per `additional_rate_limits[]` entry labeled by `limit_name`.
 - Warning lines (orange, cache-fallback states): `refresh failed: ...`, ``token expired — run `claude`/`codex` to refresh`` (via refresh-failed line), `rate limit reached (...)`, `spend limit reached` (Codex).
 - Severity classes applied to both pct text and bar fill.
+- CircleCI section: one row per running workflow (`makeBuildRow`). The bar is elapsed / usual time in a neutral blue, since nearly full is not a problem here.
 - `/tmp` section: usage row, `Clean up older than 18h` (`TMP_IDLE_HOURS`), `Largest folders` submenu. Scanned on menu open only. Deleting takes two clicks (`_askFirst`): it replaces `item.activate` so the menu stays open, ignores double clicks (`CONFIRM_DELAY_MS`) and key repeat, and closing the menu or the submenu cancels the question. State lives on the `Extension` object, like the CLI tools.
 - The whole menu is one section inside an `St.ScrollView`, limited by the max-height that `PanelMenu` sets. Create submenus with `makeSubMenuItem`, which turns off their own scrollbar; otherwise they shrink to nothing on small screens.
 - `Refresh now` action item at bottom.
 - Claude header meta leads with the Claude Code model from `~/.claude/settings.json` → `model` (`fmtClaudeModel`; `Default` when unset), in both cswap and single-account modes.
 - Each non-active cswap account submenu ends with `Switch to this account` → `cswap switch <n> --json` (`switchCswapAccount`, which first rereads the list and resolves the slot by email + organization, since slots can be renumbered), result via `Main.notify`/`notifyError`. JSON mode never prompts; errors arrive as `{"error": {"message"}}` with exit 1. cswap processes, `list` included, are never killed (timeout and `destroy()` only stop waiting), since they rewrite live credentials; module-level `_switchProcess` blocks another switch until the process exits. A switch also clears the single-account cache, which belongs to the previous account.
-- `Edit tool list…` opens `~/.config/coding-agent-quota/config.json` (`CONFIG_PATH`), writing `DEFAULT_CONFIG` first if the file is missing. `_syncTools` rereads it on enable and on every menu open, so edits need no shell restart and no file monitor. Schema: `tools[]` of `{name, update, version?, versionPattern?}`; commands are argv arrays or `sh -c` strings (`parseToolConfig`). An invalid file keeps the last valid list and shows `config.json not applied: …`. Existing files do not pick up later changes to `DEFAULT_CONFIG`.
+- `Edit settings…` opens `~/.config/coding-agent-quota/config.json` (`CONFIG_PATH`), writing `DEFAULT_CONFIG` first if the file is missing. `_syncTools` rereads it on enable and on every menu open, so edits need no shell restart and no file monitor. Schema: `circleci.token` and `tools[]` of `{name, update, version?, versionPattern?}`; without `tools` the defaults apply; commands are argv arrays or `sh -c` strings (`parseToolConfig`). An invalid file keeps the last valid list and shows `config.json not applied: …`. Existing files do not pick up later changes to `DEFAULT_CONFIG`.
 - `Update CLIs` item + tool list (from the config; defaults: Claude Code, Codex, cswap, RTK). Each row: name, installed version (`readCliVersion` — first semver token of the `version` output, or `versionPattern`; Codex via `npm ls -g` + a pattern, because its global bin dir is often off the shell PATH and the `npm ls` output starts with the install path, which under nvm contains the Node version), status. Updates run strictly one at a time (parallel `npm install -g` runs modify the same tree, and shell strings hide which programs they run); `_updating` is the lock, and `_syncTools` holds config edits back until it clears. Tool state lives on the `Extension` object so a running update survives screen-lock indicator rebuilds; versions recheck on enable and on menu open (`VERSION_RECHECK_MS`, 10 min). Updates run under coreutils `timeout -k 10 600` (own process group, so stalled curl/npm grandchildren die; exit 124/137 → `Timed out`, 127 → `<cmd> not found`, or `Command not found` for string commands) with a GLib backstop timer, so a hung update can never leave `status === null` and block later updates. RTK updates run its upstream `install.sh` (installs to `~/.local/bin`) as `s=$(curl -fsSL …) && printf '%s\n' "$s" | sh` — never plain `curl | sh`, whose exit status is `sh`'s, so a failed or truncated download would report success.
 
 ## Conventions

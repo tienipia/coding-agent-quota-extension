@@ -30,13 +30,21 @@ const WAITING = 'Waiting…';
 const TMP_IDLE_HOURS = 18;
 const TMP_TIMEOUT_SEC = 60;
 const CONFIRM_DELAY_MS = 500;
+const CIRCLE_API = 'https://circleci.com/api/v2';
+// How far back to look for running builds.
+const CIRCLE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+// A finished pipeline can run again (`Rerun workflow`), so it is still checked, less often.
+const CIRCLE_RECHECK_MS = 5 * 60 * 1000;
+// For what rarely changes: the organizations and how long workflows usually take.
+const CIRCLE_SLOW_TTL_MS = 60 * 60 * 1000;
 
 const HOME = GLib.get_home_dir();
-// Tool list used until CONFIG_PATH exists, and the initial contents of that file.
-// Commands are an argv array, or a string run through `sh -c`. `version` output is
+// Used until CONFIG_PATH exists, and the initial contents of that file. The CircleCI
+// section of the menu stays hidden while the token is empty. Tool commands are an argv array, or a string run through `sh -c`. `version` output is
 // scanned for the first semver-looking token unless `versionPattern` (a regex whose
 // first group is the version) says otherwise.
 const DEFAULT_CONFIG = {
+    circleci: { token: '' },
     tools: [
         { name: 'Claude Code', update: ['claude', 'update'], version: ['claude', '--version'] },
         {
@@ -95,6 +103,8 @@ const KNOWN_LIMIT_KINDS = {
 
 let _claudeBackoffUntil = 0;
 let _codexBackoffUntil = 0;
+// What is known about the CircleCI builds; see getCircleBuilds.
+let _circle = null;
 // Set until the `cswap switch` process exits, even if nobody waits for it any more.
 let _switchProcess = null;
 
@@ -145,6 +155,7 @@ function sendJsonRequest(session, msg) {
                 const status = msg.status_code;
                 if (status !== 200) {
                     const err = new Error(`HTTP ${status}`);
+                    err.status = status;
                     if (status === 429) {
                         let retryAfter = null;
                         try {
@@ -419,7 +430,159 @@ async function getCodexUsage(session, force = false) {
     }
 }
 
+// ---------- CircleCI data ----------
+
+// Median duration of the last successful runs of a workflow, or null without any.
+async function getCircleTypicalMs(state, get, slug, workflow, branch) {
+    const path = `/insights/${slug}/workflows/${encodeURIComponent(workflow)}?all-branches=true`;
+    let known = state.runs.get(path);
+    if (!known || Date.now() - known.at >= CIRCLE_SLOW_TTL_MS) {
+        try {
+            const { items } = await get(path);
+            known = { at: Date.now(), runs: items.filter(r => r.status === 'success') };
+            state.runs.set(path, known);
+        } catch {
+            // The build is worth showing without an estimate too.
+        }
+    }
+    const runs = known?.runs ?? [];
+    // Branches can differ a lot, for example when only one of them deploys.
+    const sameBranch = runs.filter(r => r.branch === branch);
+    const sample = (sameBranch.length >= 3 ? sameBranch : runs).slice(0, 10)
+        .map(r => r.duration).sort((a, b) => a - b);
+    return sample.length ? sample[Math.floor(sample.length / 2)] * 1000 : null;
+}
+
+// Workflows running now in the projects that the owner of the token follows, or null
+// without a token. Kept in memory only: a cached list would be wrong within minutes.
+async function getCircleBuilds(session, force = false) {
+    const token = (await loadJson(CONFIG_PATH))?.circleci?.token?.trim?.();
+    if (!token) {
+        _circle = null;
+        return null;
+    }
+    if (_circle?.token !== token) {
+        _circle = {
+            token, orgs: [], orgsAt: 0, backoffUntil: 0, builds: [],
+            finishedAt: new Map(), // pipeline id → when it was last seen without open workflows
+            runs: new Map(),
+        };
+    }
+    const state = _circle;
+    const now = Date.now();
+    if (now < state.backoffUntil) {
+        return { builds: state.builds, error: `rate-limited until ${fmtTime(new Date(state.backoffUntil))}` };
+    }
+
+    const get = path => {
+        const msg = Soup.Message.new('GET', CIRCLE_API + path);
+        msg.request_headers.append('Circle-Token', token);
+        msg.request_headers.append('User-Agent', 'coding-agent-quota/0.2');
+        return sendJsonRequest(session, msg);
+    };
+    const getPipelines = async org => {
+        try {
+            return (await get(`/pipeline?org-slug=${encodeURIComponent(org)}`)).items;
+        } catch (e) {
+            // The list of organizations includes those that do not use CircleCI.
+            if (e.status === 403 || e.status === 404) return [];
+            throw e;
+        }
+    };
+    const getRunning = async pipeline => {
+        if (!force && now - (state.finishedAt.get(pipeline.id) ?? 0) < CIRCLE_RECHECK_MS) return [];
+        const { items } = await get(`/pipeline/${pipeline.id}/workflow`);
+        // Right after a push there are no workflows yet. Later, it means that none apply.
+        const open = items.length
+            ? items.some(w => !w.stopped_at)
+            : now - Date.parse(pipeline.created_at) < CIRCLE_RECHECK_MS;
+        if (open) state.finishedAt.delete(pipeline.id);
+        else state.finishedAt.set(pipeline.id, now);
+
+        const { project_slug: slug, vcs } = pipeline;
+        const branch = vcs?.branch ?? vcs?.tag;
+        // `failing`: a job has failed and others are still running.
+        const running = items.filter(w => w.status === 'running' || w.status === 'failing');
+        return Promise.all(running.map(async w => ({
+            name: (vcs?.target_repository_url ?? slug).split('/').pop(),
+            branch,
+            workflow: w.name,
+            startedAt: Date.parse(w.created_at),
+            typicalMs: await getCircleTypicalMs(state, get, slug, w.name, branch),
+            failing: w.status === 'failing',
+        })));
+    };
+
+    const tokenProblem = error => {
+        state.builds = [];
+        state.orgsAt = 0;
+        return { builds: [], tokenProblem: true, error };
+    };
+
+    try {
+        if (force || now - state.orgsAt >= CIRCLE_SLOW_TTL_MS) {
+            state.orgs = (await get('/me/collaborations')).map(o => o.slug);
+            state.orgsAt = now;
+        }
+        // Signing up by email and logging in with GitHub can create two accounts.
+        if (!state.orgs.length) return tokenProblem('no organizations — wrong CircleCI account?');
+        const pipelines = (await Promise.all(state.orgs.map(getPipelines))).flat()
+            .filter(p => p.state !== 'errored' && now - Date.parse(p.created_at) < CIRCLE_MAX_AGE_MS);
+        const ids = new Set(pipelines.map(p => p.id));
+        for (const id of state.finishedAt.keys())
+            if (!ids.has(id)) state.finishedAt.delete(id);
+        state.builds = (await Promise.all(pipelines.map(getRunning))).flat()
+            .sort((a, b) => circleEnd(a) - circleEnd(b) || a.startedAt - b.startedAt);
+        return { builds: state.builds };
+    } catch (e) {
+        if (e.retryAfterMs != null) state.backoffUntil = Date.now() + e.retryAfterMs;
+        if (e.status === 401) return tokenProblem('token rejected — check circleci.token in config.json');
+        return { builds: state.builds, error: e.message ?? String(e) };
+    }
+}
+
+// When a build should finish. Builds without an estimate come last.
+function circleEnd(build) {
+    return build.typicalMs == null ? Number.MAX_VALUE : build.startedAt + build.typicalMs;
+}
+
 // ---------- formatters ----------
+
+function fmtCircleBuild(build, now) {
+    const elapsed = Math.max(0, now - build.startedAt);
+    const running = `running ${fmtAge(elapsed)}`;
+    if (build.typicalMs == null) {
+        return {
+            left: 'running', percent: null,
+            detail: `${build.workflow} · ${running} · no earlier runs to compare`,
+        };
+    }
+    const left = build.typicalMs - elapsed;
+    const usually = `usually ${fmtAge(build.typicalMs)}`;
+    if (left > 0) {
+        return {
+            left: `~${fmtMinutesLeft(left)} left`, percent: 100 * elapsed / build.typicalMs,
+            detail: `${build.workflow} · done about ${fmtTime(new Date(circleEnd(build)))} · ${usually}`,
+        };
+    }
+    return {
+        left: left > -60_000 ? 'any moment' : `${fmtDur(-left)} over`, percent: 100,
+        detail: `${build.workflow} · ${running} · ${usually}`,
+    };
+}
+
+// The next build to finish, which getCircleBuilds puts first, and how many more are running.
+function fmtCirclePanel(builds, now) {
+    const [next] = builds;
+    const left = circleEnd(next) - now;
+    const text = next.typicalMs == null ? '…' : left > 0 ? fmtMinutesLeft(left) : 'soon';
+    return builds.length > 1 ? `${text} +${builds.length - 1}` : text;
+}
+
+// Rounds up, so that the last minute does not read as 0m.
+function fmtMinutesLeft(ms) {
+    return fmtDur(Math.ceil(ms / 60_000) * 60_000);
+}
 
 function fmtDur(ms) {
     if (ms <= 0) return 'now';
@@ -539,7 +702,8 @@ function makeVerticalBox(styleClass) {
     return box;
 }
 
-function makeProgressBar(percent) {
+// `severity: false` for bars where nearly full is not a problem.
+function makeProgressBar(percent, { severity = true } = {}) {
     const track = new St.BoxLayout({
         style_class: 'tokens-bar-track',
         // Otherwise the track grows with the row, while the fill is sized for BAR_WIDTH.
@@ -549,7 +713,8 @@ function makeProgressBar(percent) {
     const fill = new St.Widget({ style_class: 'tokens-bar-fill' });
     const fillW = Math.max(2, Math.min(BAR_WIDTH, Math.round(BAR_WIDTH * percent / 100)));
     fill.set_width(fillW);
-    if (percent >= 80) fill.add_style_class_name('tokens-bar-fill-danger');
+    if (!severity) fill.add_style_class_name('tokens-bar-fill-neutral');
+    else if (percent >= 80) fill.add_style_class_name('tokens-bar-fill-danger');
     else if (percent >= 50) fill.add_style_class_name('tokens-bar-fill-warn');
     track.add_child(fill);
     return track;
@@ -582,6 +747,26 @@ function makeWindowRow(label, utilization, resetDate, now) {
             style_class: 'tokens-window-reset',
         }));
     }
+    return row;
+}
+
+function makeBuildRow(build, now) {
+    const { left, percent, detail } = fmtCircleBuild(build, now);
+    const row = makeVerticalBox('tokens-window-row');
+    const top = new St.BoxLayout({ style_class: 'tokens-window-row-top' });
+    top.add_child(new St.Label({
+        text: [build.name, build.branch].filter(Boolean).join(' · '),
+        style_class: 'tokens-window-label tokens-build-name',
+        x_expand: true,
+        y_align: Clutter.ActorAlign.CENTER,
+    }));
+    if (build.failing) top.add_child(new St.Label({ text: 'failing', style_class: 'tokens-warn' }));
+    top.add_child(new St.Label({
+        text: left, style_class: 'tokens-window-pct', y_align: Clutter.ActorAlign.CENTER,
+    }));
+    row.add_child(top);
+    if (percent != null) row.add_child(makeProgressBar(percent, { severity: false }));
+    row.add_child(new St.Label({ text: detail, style_class: 'tokens-window-reset' }));
     return row;
 }
 
@@ -679,8 +864,12 @@ async function readConfigText() {
 }
 
 function parseToolConfig(text) {
-    const tools = JSON.parse(text)?.tools;
+    const config = JSON.parse(text);
+    // A file with only a CircleCI token keeps the default tools.
+    const tools = config && config.tools === undefined ? DEFAULT_CONFIG.tools : config?.tools;
     if (!Array.isArray(tools)) throw new Error('"tools" must be an array');
+    if (config.circleci !== undefined && typeof config.circleci?.token !== 'string')
+        throw new Error('"circleci.token" must be a string');
     const names = new Set();
     return tools.map((tool, i) => {
         const fail = msg => {
@@ -828,7 +1017,7 @@ function fmtItems(count) {
 
 const QuotaIndicator = GObject.registerClass(
 class QuotaIndicator extends PanelMenu.Button {
-    _init(extPath, onUpdateClis, onEditTools, onDeleteTmp) {
+    _init(extPath, onUpdateClis, onEditConfig, onDeleteTmp) {
         super._init(0.0, 'Coding Agent Quota', false);
 
         this._extPath = extPath;
@@ -857,7 +1046,7 @@ class QuotaIndicator extends PanelMenu.Button {
         });
         this._panelBox.add_child(this._placeholder);
 
-        this._buildMenu(onUpdateClis, onEditTools);
+        this._buildMenu(onUpdateClis, onEditConfig);
 
         // Fire-and-forget async setup; UI populates as it completes.
         this._setupAsync().catch(e => {
@@ -884,6 +1073,10 @@ class QuotaIndicator extends PanelMenu.Button {
         this._codexPanel  = this._mkPanelService('codex');
         this._panelBox.add_child(this._claudePanel.box);
         this._panelBox.add_child(this._codexPanel.box);
+        // Only there while something is running.
+        this._circlePanel = this._mkPanelService('circleci');
+        this._circlePanel.box.hide();
+        this._panelBox.add_child(this._circlePanel.box);
 
         try {
             await this._refresh(false);
@@ -904,7 +1097,7 @@ class QuotaIndicator extends PanelMenu.Button {
     }
 
     async _preloadGicons() {
-        for (const name of ['claude', 'codex']) {
+        for (const name of ['claude', 'codex', 'circleci']) {
             const srcPath = GLib.build_filenamev([
                 this._extPath, 'icons', `${name}-symbolic.svg`,
             ]);
@@ -961,7 +1154,7 @@ class QuotaIndicator extends PanelMenu.Button {
         svc.pct.add_style_class_name(severityClass(value, 'tokens-panel-pct'));
     }
 
-    _buildMenu(onUpdateClis, onEditTools) {
+    _buildMenu(onUpdateClis, onEditConfig) {
         // PanelMenu limits the menu to the height of the screen, so the content scrolls.
         const content = new PopupMenu.PopupMenuSection();
         content.actor = new St.ScrollView({
@@ -988,6 +1181,14 @@ class QuotaIndicator extends PanelMenu.Button {
 
         content.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
+        // Hidden without a CircleCI token. The menu then also hides one of the two
+        // separators around it.
+        this._circleSection = new PopupMenu.PopupMenuSection();
+        this._circleSection.actor.hide();
+        content.addMenuItem(this._circleSection);
+
+        content.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
         this._tmpSection = new PopupMenu.PopupMenuSection();
         content.addMenuItem(this._tmpSection);
         this._tmpCleanItem = new PopupMenu.PopupMenuItem('');
@@ -1011,7 +1212,7 @@ class QuotaIndicator extends PanelMenu.Button {
         content.addMenuItem(refreshItem);
         this._updateItem = content.addAction('Update CLIs', onUpdateClis);
         // Above the list, whose length is up to the user and can overflow the screen.
-        content.addAction('Edit tool list…', onEditTools);
+        content.addAction('Edit settings…', onEditConfig);
         this._updateSection = new PopupMenu.PopupMenuSection();
         content.addMenuItem(this._updateSection);
     }
@@ -1170,9 +1371,10 @@ class QuotaIndicator extends PanelMenu.Button {
             if (this._destroyed) return;
         }
 
-        const [claudeRes, codexRes] = await Promise.allSettled([
+        const [claudeRes, codexRes, circleRes] = await Promise.allSettled([
             this._getClaudeData(force),
             getCodexUsage(this._session, force),
+            getCircleBuilds(this._session, force),
         ]);
         if (this._destroyed) return;
 
@@ -1186,6 +1388,7 @@ class QuotaIndicator extends PanelMenu.Button {
         this._renderPanel(claudeData, codexData?.usage, claudeErr, codexErr);
         this._renderClaude(claudeData, claudeErr);
         this._renderCodex(codexData, codexErr);
+        this._renderCircle(circleRes.value ?? null);
     }
 
     async _switchAccount(account) {
@@ -1451,6 +1654,38 @@ class QuotaIndicator extends PanelMenu.Button {
         addCustomItem(this._codexSection, wrap);
     }
 
+    _renderCircle(data) {
+        const now = Date.now();
+        const builds = data?.builds ?? [];
+
+        if (this._circlePanel) {
+            const { box, pct: label } = this._circlePanel;
+            box.visible = builds.length > 0 || !!data?.tokenProblem;
+            label.text = data?.tokenProblem ? '!' : builds.length ? fmtCirclePanel(builds, now) : '';
+            const alert = data?.tokenProblem ? 'error' : builds.some(b => b.failing) ? 'warn' : null;
+            for (const c of ['warn', 'error']) label.remove_style_class_name(`tokens-panel-pct-${c}`);
+            if (alert) label.add_style_class_name(`tokens-panel-pct-${alert}`);
+        }
+
+        this._circleSection.removeAll();
+        this._circleSection.actor.visible = !!data;
+        if (!data) return;
+        const wrap = makeVerticalBox('tokens-popup-section');
+        wrap.add_child(makeServiceHeader(
+            this._mkIcon('circleci', HEADER_ICON_PX, 'tokens-svc-header-icon'),
+            'CircleCI', builds.length ? `${builds.length} running` : ''));
+        if (data.error) {
+            wrap.add_child(new St.Label({
+                text: data.tokenProblem ? data.error : `refresh failed: ${data.error}`,
+                style_class: data.tokenProblem ? 'tokens-error' : 'tokens-warn',
+            }));
+        }
+        for (const build of builds) wrap.add_child(makeBuildRow(build, now));
+        if (!builds.length && !data.error)
+            wrap.add_child(new St.Label({ text: 'No builds running', style_class: 'tokens-empty' }));
+        addCustomItem(this._circleSection, wrap);
+    }
+
     destroy() {
         this._destroyed = true;
         this._cswapCancellable?.cancel();
@@ -1473,8 +1708,8 @@ export default class QuotaExtension extends Extension {
             () => this._updateClis().catch(e => {
                 console.error(`coding-agent-quota: update failed: ${e}`);
             }),
-            () => this._editTools().catch(e => {
-                Main.notifyError('Could not open the tool list', `${CONFIG_PATH}: ${e.message}`);
+            () => this._editConfig().catch(e => {
+                Main.notifyError('Could not open the settings', `${CONFIG_PATH}: ${e.message}`);
             }),
             request => this._deleteTmp(request).catch(e => {
                 console.error(`coding-agent-quota: /tmp cleanup failed: ${e}`);
@@ -1527,7 +1762,7 @@ export default class QuotaExtension extends Extension {
         this._checkCliVersions();
     }
 
-    async _editTools() {
+    async _editConfig() {
         const file = Gio.File.new_for_path(CONFIG_PATH);
         if (await readConfigText() === null) {
             try {

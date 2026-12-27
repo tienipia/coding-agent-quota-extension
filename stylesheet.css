@@ -93,6 +93,11 @@
 
 .tokens-bar-fill-warn   { background-color: #ffb74d; }
 .tokens-bar-fill-danger { background-color: #ef5350; }
+.tokens-bar-fill-neutral { background-color: #64b5f6; }
+
+.tokens-build-name {
+    max-width: 260px;
+}
 
 /* extra usage and error */
 
