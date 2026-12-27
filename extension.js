@@ -542,6 +542,8 @@ function makeVerticalBox(styleClass) {
 function makeProgressBar(percent) {
     const track = new St.BoxLayout({
         style_class: 'tokens-bar-track',
+        // Otherwise the track grows with the row, while the fill is sized for BAR_WIDTH.
+        x_align: Clutter.ActorAlign.START,
     });
     track.set_width(BAR_WIDTH);
     const fill = new St.Widget({ style_class: 'tokens-bar-fill' });
